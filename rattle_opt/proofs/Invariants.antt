@@ -1,0 +1,38 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ◌-◌, ◌≤◌
+from Rattle.kokkos_simd_opt.crate.given use
+    kokkos_simd_exp_f32-given, kokkos_simd_hypot_f32-given, kokkos_simd_tanh_f32-given
+from native.List use length
+from std.Path use ◌≡◌
+
+abbrev pub kokkos_simd_exp_f32 {𝓁} : kokkos_simd_exp_f32-given {𝓁, _}
+kokkos_simd_exp_f32 = record {
+  loop-i16 = λ now. (now.i16 ≤ now.n) × (length now.out.old ≡ length now.args.out.old);
+  loop-i16-measure = λ now. now.n - now.i16;
+  loop-i8 = λ now. (now.i8 ≤ now.n) × (length now.out.old ≡ length now.args.out.old);
+  loop-i8-measure = λ now. now.n - now.i8;
+  loop-it = λ now. (now.it ≤ now.n) × (length now.out.old ≡ length now.args.out.old);
+  loop-it-measure = λ now. now.n - now.it;
+}
+
+abbrev pub kokkos_simd_tanh_f32 {𝓁} : kokkos_simd_tanh_f32-given {𝓁, _}
+kokkos_simd_tanh_f32 = record {
+  loop-i16 = λ now. (now.i16 ≤ now.n) × (length now.out.old ≡ length now.args.out.old);
+  loop-i16-measure = λ now. now.n - now.i16;
+  loop-i8 = λ now. (now.i8 ≤ now.n) × (length now.out.old ≡ length now.args.out.old);
+  loop-i8-measure = λ now. now.n - now.i8;
+  loop-it = λ now. (now.it ≤ now.n) × (length now.out.old ≡ length now.args.out.old);
+  loop-it-measure = λ now. now.n - now.it;
+}
+
+abbrev pub kokkos_simd_hypot_f32 {𝓁} : kokkos_simd_hypot_f32-given {𝓁, _}
+kokkos_simd_hypot_f32 = record {
+  loop-i16 = λ now. (now.i16 ≤ now.n) × (length now.out.old ≡ length now.args.out.old);
+  loop-i16-measure = λ now. now.n - now.i16;
+  loop-i8 = λ now. (now.i8 ≤ now.n) × (length now.out.old ≡ length now.args.out.old);
+  loop-i8-measure = λ now. now.n - now.i8;
+  loop-it = λ now. (now.it ≤ now.n) × (length now.out.old ≡ length now.args.out.old);
+  loop-it-measure = λ now. now.n - now.it;
+}

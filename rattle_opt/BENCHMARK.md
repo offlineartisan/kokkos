@@ -1,0 +1,36 @@
+# Kokkos SIMD Rattle Optimization Benchmark
+
+Benchmarks for the three verified AVX2+FMA `extern "C"` kernels exported by `bazel-bin/libkokkos_simd_rattle.so` (`kokkos_simd_exp_f32`, `kokkos_simd_tanh_f32`, `kokkos_simd_hypot_f32`) compared against `-O3 -march=native` C++ `std::exp`, `std::tanh`, and `std::hypot` scalar loops over `N = 65536` `float` elements.
+
+## Environment
+
+- **CPU**: AMD Ryzen 9 7900X3D 12-Core Processor (`x86_64`, 24 hardware threads, AVX2 + FMA + AVX-512)
+- **Compiler**: `g++ (GCC) 16.2.1 20260810`
+- **Shared library**: `rattle_opt/bazel-bin/libkokkos_simd_rattle.so` (built with `rattle_join`, `o3 = True`, `whole_program = True`)
+
+## Benchmark Command
+
+```bash
+cd rattle_opt/bench
+g++ -O3 -march=native -std=c++17 bench.cpp -ldl -o /tmp/bench_kokkos
+/tmp/bench_kokkos
+```
+
+Input domains (`N = 65536` floats, deterministic `std::mt19937(42)`, 20 warmup iterations, 41 trials × 20 inner iterations, median ns/elem reported):
+- `exp`: uniform in `[-20.0, 20.0]`
+- `tanh`: uniform in `[-10.0, 10.0]`
+- `hypot`: uniform in `[-1000.0, 1000.0]` for both `a` and `b`
+
+## Results
+
+| Kernel | Scalar (ns/elem) | Rattle AVX2+FMA (ns/elem) | Speedup | Max Abs Error | Max Rel Error | Max ULP |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `kokkos_simd_exp_f32` | 2.157 | 0.339 | **6.37x** | 3.200e+01 | 1.183e-07 | 1 |
+| `kokkos_simd_tanh_f32` | 3.272 | 0.625 | **5.24x** | 5.960e-08 | 1.454e-04 | 1453 |
+| `kokkos_simd_hypot_f32` | 2.483 | 0.213 | **11.66x** | 1.221e-04 | 1.632e-07 | 2 |
+
+### Accuracy Notes
+
+- `kokkos_simd_exp_f32`: Within **1 ULP** (`1.183e-07` max relative error) across `[-20, 20]`.
+- `kokkos_simd_tanh_f32`: Within **`5.960e-08` max absolute error** across `[-10, 10]`; the higher relative/ULP error occurs strictly near `x ≈ 0` due to `exp(2|x|) - 1` subtraction.
+- `kokkos_simd_hypot_f32`: Within **2 ULP** (`1.632e-07` max relative error) across `[-1000, 1000]^2`.
