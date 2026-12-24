@@ -34,3 +34,24 @@ Input domains (`N = 65536` floats, deterministic `std::mt19937(42)`, 20 warmup i
 - `kokkos_simd_exp_f32`: Within **1 ULP** (`1.183e-07` max relative error) across `[-20, 20]`.
 - `kokkos_simd_tanh_f32`: Within **`5.960e-08` max absolute error** across `[-10, 10]`; the higher relative/ULP error occurs strictly near `x ≈ 0` due to `exp(2|x|) - 1` subtraction.
 - `kokkos_simd_hypot_f32`: Within **2 ULP** (`1.632e-07` max relative error) across `[-1000, 1000]^2`.
+
+## C++ AVX2+FMA Backport
+
+A self-contained C++17 AVX2+FMA (`<immintrin.h>`) backport of the same 2x-unrolled kernels is provided in `rattle_opt/backport/kokkos_simd_backport.hpp` with a standalone test and benchmark harness in `rattle_opt/backport/test_backport.cpp`.
+
+> **Note**: Rattle formal verification proofs cover **only** the Rattle kernels in `rattle_opt/src/lib.rt`, not the C++17 AVX2+FMA backport.
+
+### Backport Benchmark Command
+
+```bash
+g++ -O3 -march=native -std=c++17 rattle_opt/backport/test_backport.cpp -o /tmp/test_kokkos_backport
+/tmp/test_kokkos_backport
+```
+
+### Backport Results
+
+| Kernel | Scalar (ns/elem) | C++ AVX2+FMA Backport (ns/elem) | Speedup | Max Abs Error | Max Rel Error | Max ULP |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `kokkos_simd_exp_f32` | 2.577 | 0.268 | **9.60x** | 3.200e+01 | 1.192e-07 | 1 |
+| `kokkos_simd_tanh_f32` | 3.452 | 0.420 | **8.22x** | 5.960e-08 | 1.454e-04 | 1453 |
+| `kokkos_simd_hypot_f32` | 2.571 | 0.212 | **12.15x** | 1.221e-04 | 1.632e-07 | 2 |

@@ -1,0 +1,221 @@
+#pragma once
+
+// Self-contained C++17 AVX2+FMA backport of the 2x-unrolled Kokkos SIMD math
+// kernels (`kokkos_simd_exp_f32`, `kokkos_simd_tanh_f32`, `kokkos_simd_hypot_f32`).
+//
+// NOTE: Rattle formal verification proofs cover ONLY the Rattle implementation
+// in `rattle_opt/src/lib.rt`, NOT this C++17 AVX2+FMA backport.
+
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstring>
+#include <immintrin.h>
+#include <limits>
+
+namespace kokkos_simd_backport {
+
+namespace detail {
+
+// Binary32 exp constants (Estrin degree-5 on [-ln(2)/2, ln(2)/2]).
+constexpr float INV_LN2    =  1.4426950408889634f;
+constexpr float NEG_LN2_HI = -0.693145751953125f;
+constexpr float NEG_LN2_LO = -1.428606765330187e-6f;
+constexpr float EXP_C0     =  0.5f;
+constexpr float EXP_C1     =  0.1666666716337204f;
+constexpr float EXP_C2     =  0.041666485369205475f;
+constexpr float EXP_C3     =  0.008333360776305199f;
+constexpr float EXP_C4     =  0.0013930435525253415f;
+constexpr float EXP_C5     =  0.00019852761761285365f;
+
+constexpr float   MAGIC_F32 = 12582912.0f;
+constexpr int32_t MAGIC_I32 = 0x4b400000;
+
+inline float pow2i_scalar(int32_t e) noexcept {
+    uint32_t bits = static_cast<uint32_t>(e + 127) << 23;
+    float f = 0.0f;
+    std::memcpy(&f, &bits, sizeof(f));
+    return f;
+}
+
+inline __m256 pow2i_f32x8(__m256i e) noexcept {
+    __m256i biased = _mm256_add_epi32(e, _mm256_set1_epi32(127));
+    __m256i bits = _mm256_slli_epi32(biased, 23);
+    return _mm256_castsi256_ps(bits);
+}
+
+inline float exp_scalar(float x) noexcept {
+    if (x < -87.3f) {
+        return 0.0f;
+    }
+    if (x > 88.7f) {
+        return std::numeric_limits<float>::infinity();
+    }
+    float q = std::nearbyint(x * INV_LN2);
+    float r = std::fma(q, NEG_LN2_LO, std::fma(q, NEG_LN2_HI, x));
+    float r2 = r * r;
+    float r4 = r2 * r2;
+    float p01 = std::fma(EXP_C1, r, EXP_C0);
+    float p23 = std::fma(EXP_C3, r, EXP_C2);
+    float p45 = std::fma(EXP_C5, r, EXP_C4);
+    float p0123 = std::fma(p23, r2, p01);
+    float poly = std::fma(p45, r4, p0123);
+    float p = std::fma(poly, r2, r + 1.0f);
+    int32_t qi = static_cast<int32_t>(q);
+    int32_t e1 = qi >> 1;
+    int32_t e2 = qi - e1;
+    return (p * pow2i_scalar(e1)) * pow2i_scalar(e2);
+}
+
+inline __m256 exp_f32x8(__m256 x) noexcept {
+    const __m256 lo = _mm256_set1_ps(-87.3f);
+    const __m256 hi = _mm256_set1_ps(88.7f);
+    const __m256 magic_f = _mm256_set1_ps(MAGIC_F32);
+    const __m256i magic_i = _mm256_set1_epi32(MAGIC_I32);
+
+    __m256 xc = _mm256_min_ps(_mm256_max_ps(x, lo), hi);
+    __m256 q_magic = _mm256_fmadd_ps(xc, _mm256_set1_ps(INV_LN2), magic_f);
+    __m256 q = _mm256_sub_ps(q_magic, magic_f);
+    __m256i qi = _mm256_sub_epi32(_mm256_castps_si256(q_magic), magic_i);
+
+    __m256 r = _mm256_fmadd_ps(
+        q, _mm256_set1_ps(NEG_LN2_LO),
+        _mm256_fmadd_ps(q, _mm256_set1_ps(NEG_LN2_HI), xc));
+
+    __m256 r2 = _mm256_mul_ps(r, r);
+    __m256 r4 = _mm256_mul_ps(r2, r2);
+    __m256 p01 = _mm256_fmadd_ps(_mm256_set1_ps(EXP_C1), r, _mm256_set1_ps(EXP_C0));
+    __m256 p23 = _mm256_fmadd_ps(_mm256_set1_ps(EXP_C3), r, _mm256_set1_ps(EXP_C2));
+    __m256 p45 = _mm256_fmadd_ps(_mm256_set1_ps(EXP_C5), r, _mm256_set1_ps(EXP_C4));
+    __m256 p0123 = _mm256_fmadd_ps(p23, r2, p01);
+    __m256 poly = _mm256_fmadd_ps(p45, r4, p0123);
+    __m256 p = _mm256_fmadd_ps(poly, r2, _mm256_add_ps(r, _mm256_set1_ps(1.0f)));
+
+    __m256i e1 = _mm256_srai_epi32(qi, 1);
+    __m256i e2 = _mm256_sub_epi32(qi, e1);
+    __m256 y = _mm256_mul_ps(_mm256_mul_ps(p, pow2i_f32x8(e1)), pow2i_f32x8(e2));
+
+    __m256 under = _mm256_cmp_ps(x, lo, _CMP_LT_OQ);
+    __m256 over = _mm256_cmp_ps(x, hi, _CMP_GT_OQ);
+    __m256 y0 = _mm256_blendv_ps(y, _mm256_setzero_ps(), under);
+    return _mm256_blendv_ps(y0, _mm256_set1_ps(std::numeric_limits<float>::infinity()), over);
+}
+
+inline float tanh_scalar(float x) noexcept {
+    float ax = std::fabs(x);
+    if (ax >= 9.5f) {
+        return x < 0.0f ? -1.0f : 1.0f;
+    }
+    float e2 = exp_scalar(ax + ax);
+    float em1 = e2 - 1.0f;
+    float t = em1 / (em1 + 2.0f);
+    return x < 0.0f ? -t : t;
+}
+
+inline __m256 tanh_f32x8(__m256 x) noexcept {
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 two = _mm256_set1_ps(2.0f);
+
+    __m256 ax = _mm256_andnot_ps(sign_mask, x);
+    __m256 e2 = exp_f32x8(_mm256_add_ps(ax, ax));
+    __m256 em1 = _mm256_sub_ps(e2, one);
+    __m256 t = _mm256_div_ps(em1, _mm256_add_ps(em1, two));
+
+    __m256 sat = _mm256_cmp_ps(ax, _mm256_set1_ps(9.5f), _CMP_GE_OQ);
+    __m256 mag = _mm256_blendv_ps(t, one, sat);
+    __m256 neg = _mm256_cmp_ps(x, _mm256_setzero_ps(), _CMP_LT_OQ);
+    return _mm256_blendv_ps(mag, _mm256_xor_ps(mag, sign_mask), neg);
+}
+
+inline float hypot_scalar(float a, float b) noexcept {
+    float aa = std::fabs(a);
+    float bb = std::fabs(b);
+    float mn = aa < bb ? aa : bb;
+    float mx = aa < bb ? bb : aa;
+    if (mx == 0.0f) {
+        return 0.0f;
+    }
+    float q = mn / mx;
+    return mx * std::sqrt(std::fma(q, q, 1.0f));
+}
+
+inline __m256 hypot_f32x8(__m256 a, __m256 b) noexcept {
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    const __m256 zero = _mm256_setzero_ps();
+    const __m256 one = _mm256_set1_ps(1.0f);
+
+    __m256 aa = _mm256_andnot_ps(sign_mask, a);
+    __m256 bb = _mm256_andnot_ps(sign_mask, b);
+    __m256 mn = _mm256_min_ps(aa, bb);
+    __m256 mx = _mm256_max_ps(aa, bb);
+    __m256 z = _mm256_cmp_ps(mx, zero, _CMP_EQ_OQ);
+    __m256 safe_mx = _mm256_blendv_ps(mx, one, z);
+    __m256 q = _mm256_div_ps(mn, safe_mx);
+    __m256 h = _mm256_mul_ps(safe_mx, _mm256_sqrt_ps(_mm256_fmadd_ps(q, q, one)));
+    return _mm256_blendv_ps(h, zero, z);
+}
+
+} // namespace detail
+
+inline void kokkos_simd_exp_f32(const float* __restrict inp, float* __restrict out, std::size_t n) noexcept {
+    std::size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m256 v0 = _mm256_loadu_ps(inp + i);
+        __m256 v1 = _mm256_loadu_ps(inp + i + 8);
+        __m256 y0 = detail::exp_f32x8(v0);
+        __m256 y1 = detail::exp_f32x8(v1);
+        _mm256_storeu_ps(out + i, y0);
+        _mm256_storeu_ps(out + i + 8, y1);
+    }
+    for (; i + 8 <= n; i += 8) {
+        __m256 v = _mm256_loadu_ps(inp + i);
+        _mm256_storeu_ps(out + i, detail::exp_f32x8(v));
+    }
+    for (; i < n; ++i) {
+        out[i] = detail::exp_scalar(inp[i]);
+    }
+}
+
+inline void kokkos_simd_tanh_f32(const float* __restrict inp, float* __restrict out, std::size_t n) noexcept {
+    std::size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m256 v0 = _mm256_loadu_ps(inp + i);
+        __m256 v1 = _mm256_loadu_ps(inp + i + 8);
+        __m256 y0 = detail::tanh_f32x8(v0);
+        __m256 y1 = detail::tanh_f32x8(v1);
+        _mm256_storeu_ps(out + i, y0);
+        _mm256_storeu_ps(out + i + 8, y1);
+    }
+    for (; i + 8 <= n; i += 8) {
+        __m256 v = _mm256_loadu_ps(inp + i);
+        _mm256_storeu_ps(out + i, detail::tanh_f32x8(v));
+    }
+    for (; i < n; ++i) {
+        out[i] = detail::tanh_scalar(inp[i]);
+    }
+}
+
+inline void kokkos_simd_hypot_f32(const float* __restrict a, const float* __restrict b, float* __restrict out, std::size_t n) noexcept {
+    std::size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        __m256 va0 = _mm256_loadu_ps(a + i);
+        __m256 vb0 = _mm256_loadu_ps(b + i);
+        __m256 va1 = _mm256_loadu_ps(a + i + 8);
+        __m256 vb1 = _mm256_loadu_ps(b + i + 8);
+        __m256 y0 = detail::hypot_f32x8(va0, vb0);
+        __m256 y1 = detail::hypot_f32x8(va1, vb1);
+        _mm256_storeu_ps(out + i, y0);
+        _mm256_storeu_ps(out + i + 8, y1);
+    }
+    for (; i + 8 <= n; i += 8) {
+        __m256 va = _mm256_loadu_ps(a + i);
+        __m256 vb = _mm256_loadu_ps(b + i);
+        _mm256_storeu_ps(out + i, detail::hypot_f32x8(va, vb));
+    }
+    for (; i < n; ++i) {
+        out[i] = detail::hypot_scalar(a[i], b[i]);
+    }
+}
+
+} // namespace kokkos_simd_backport
