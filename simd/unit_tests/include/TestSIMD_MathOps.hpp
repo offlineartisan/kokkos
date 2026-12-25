@@ -553,11 +553,11 @@ void host_check_float_math_edge_cases_one_abi() {
       }
     }
 
-    // tanh edge cases: +/-0 (signbit), +/-Inf, NaN, near-zero (1e-5, 1e-3),
-    // polynomial/rational boundary (0.24, 0.26), saturation (+/-10)
-    const float tanh_in[] = {+0.0f, -0.0f,  inf,    -inf,   nan,    1e-5f,
-                             -1e-5f, 1e-3f, -1e-3f, 0.24f,  -0.24f, 0.26f,
-                             -0.26f, 1.0f,  10.0f,  -10.0f};
+    // tanh edge cases: +/-0 (signbit), +/-Inf, NaN, near-zero (1e-40 subnormal,
+    // 1e-5, 1e-3), mid-range, and saturation (+/-10)
+    const float tanh_in[] = {+0.0f,  -0.0f,  inf,    -inf,   nan,    1e-40f,
+                             -1e-40f, 1e-5f, -1e-5f, 1e-3f,  -1e-3f, 0.25f,
+                             -0.25f, 1.0f,   10.0f,  -10.0f};
     for (std::size_t i = 0; i + width <= std::size(tanh_in); i += width) {
       simd_type v(tanh_in + i, Kokkos::Experimental::simd_flag_default);
       simd_type r = Kokkos::tanh(v);

@@ -1695,6 +1695,7 @@ struct simd_native_ops<float, simd_abi::avx2_fixed_size<8>, simd_host_tag> {
 #endif
 
 #if defined(__FMA__)
+#ifndef KOKKOS_HAVE_INTEL_SVML
   static inline __m256 avx2_fma_exp_ps(__m256 x) noexcept {
     const __m256 lo      = _mm256_set1_ps(-104.0f);
     const __m256 hi      = _mm256_set1_ps(88.722839f);
@@ -1748,38 +1749,57 @@ struct simd_native_ops<float, simd_abi::avx2_fixed_size<8>, simd_host_tag> {
     y = _mm256_blendv_ps(y, _mm256_set1_ps(INFINITY), over);
     return _mm256_blendv_ps(y, x, isnan);
   }
+#endif
 
   static inline __m256 avx2_fma_tanh_ps(__m256 x) noexcept {
-    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
-    const __m256 ax        = _mm256_andnot_ps(sign_mask, x);
-    const __m256 sign      = _mm256_and_ps(sign_mask, x);
+    // Compute tanh(x) = sign(x) * expm1(2|x|) / (expm1(2|x|) + 2).
+    // Evaluating expm1 directly avoids catastrophic cancellation near 0
+    // and preserves -0.0 without a separate small-|x| polynomial path.
+    const __m256 sign_mask  = _mm256_set1_ps(-0.0f);
+    const __m256 sign       = _mm256_and_ps(sign_mask, x);
+    const __m256 ax         = _mm256_andnot_ps(sign_mask, x);
+    const __m256 xc         = _mm256_min_ps(ax, _mm256_set1_ps(9.5f));
+    const __m256 t          = _mm256_add_ps(xc, xc);
 
-    // Rational path for |x| >= 0.25: (exp(2|x|) - 1) / (exp(2|x|) + 1).
-    const __m256 e2  = avx2_fma_exp_ps(_mm256_add_ps(ax, ax));
-    const __m256 em1 = _mm256_sub_ps(e2, _mm256_set1_ps(1.0f));
-    const __m256 rat =
+    const __m256 inv_ln2    = _mm256_set1_ps(1.4426950408889634f);
+    const __m256 magic      = _mm256_set1_ps(12582912.0f);
+    const __m256i magic_i   = _mm256_set1_epi32(0x4b400000);
+    const __m256 neg_ln2_hi = _mm256_set1_ps(-0.693145751953125f);
+    const __m256 neg_ln2_lo = _mm256_set1_ps(-1.428606765330187e-6f);
+
+    const __m256 q_magic = _mm256_fmadd_ps(t, inv_ln2, magic);
+    const __m256 q       = _mm256_sub_ps(q_magic, magic);
+    const __m256i qi =
+        _mm256_sub_epi32(_mm256_castps_si256(q_magic), magic_i);
+    const __m256 pow2q = _mm256_castsi256_ps(
+        _mm256_slli_epi32(_mm256_add_epi32(qi, _mm256_set1_epi32(127)), 23));
+
+    // 2-part Cody-Waite range reduction into [-ln(2)/2, ln(2)/2].
+    const __m256 r =
+        _mm256_fmadd_ps(q, neg_ln2_lo, _mm256_fmadd_ps(q, neg_ln2_hi, t));
+
+    // Degree-5 Estrin polynomial for y = exp(r) - 1.
+    const __m256 r2 = _mm256_mul_ps(r, r);
+    const __m256 r4 = _mm256_mul_ps(r2, r2);
+    const __m256 q0 =
+        _mm256_fmadd_ps(r, _mm256_set1_ps(0.1666666716337204f),
+                        _mm256_set1_ps(0.5f));
+    const __m256 q1 =
+        _mm256_fmadd_ps(r, _mm256_set1_ps(0.008333360776305199f),
+                        _mm256_set1_ps(0.041666485369205475f));
+    const __m256 q2 =
+        _mm256_fmadd_ps(r, _mm256_set1_ps(0.00019852761761285365f),
+                        _mm256_set1_ps(0.0013930435525253415f));
+    const __m256 p = _mm256_fmadd_ps(r4, q2, _mm256_fmadd_ps(r2, q1, q0));
+    const __m256 y = _mm256_fmadd_ps(r2, p, r);
+
+    const __m256 em1 =
+        _mm256_fmadd_ps(y, pow2q, _mm256_sub_ps(pow2q, _mm256_set1_ps(1.0f)));
+    __m256 z =
         _mm256_div_ps(em1, _mm256_add_ps(em1, _mm256_set1_ps(2.0f)));
-    const __m256 sat =
-        _mm256_cmp_ps(ax, _mm256_set1_ps(9.5f), _CMP_GE_OQ);
-    const __m256 mag = _mm256_blendv_ps(rat, _mm256_set1_ps(1.0f), sat);
-    const __m256 large = _mm256_or_ps(mag, sign);
-
-    // Degree-7 odd polynomial for |x| < 0.25 (avoids cancellation, preserves -0.0).
-    const __m256 x2 = _mm256_mul_ps(x, x);
-    __m256 poly = _mm256_fmadd_ps(
-        x2, _mm256_set1_ps(-0.05396825396825397f),
-        _mm256_set1_ps(0.13333333333333333f));
-    poly = _mm256_fmadd_ps(x2, poly, _mm256_set1_ps(-0.3333333333333333f));
-    const __m256 small_raw =
-        _mm256_fmadd_ps(x, _mm256_mul_ps(x2, poly), x);
-    const __m256 small =
-        _mm256_or_ps(_mm256_andnot_ps(sign_mask, small_raw), sign);
-
-    const __m256 is_small =
-        _mm256_cmp_ps(ax, _mm256_set1_ps(0.25f), _CMP_LT_OQ);
-    const __m256 res   = _mm256_blendv_ps(large, small, is_small);
     const __m256 isnan = _mm256_cmp_ps(x, x, _CMP_UNORD_Q);
-    return _mm256_blendv_ps(res, x, isnan);
+    z                  = _mm256_blendv_ps(z, x, isnan);
+    return _mm256_or_ps(z, sign);
   }
 
   static inline __m256 avx2_fma_hypot_ps(__m256 a, __m256 b) noexcept {
