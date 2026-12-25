@@ -525,8 +525,91 @@ class simd_device_math_ops_functor {
   }
 };
 
+template <typename Abi>
+void host_check_float_math_edge_cases_one_abi() {
+  if constexpr (is_simd_avail_v<float, Abi>) {
+    using simd_type = Kokkos::Experimental::basic_simd<float, Abi>;
+    constexpr auto width = simd_type::size();
+    const float inf = std::numeric_limits<float>::infinity();
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+
+    // exp edge cases: +/-0, +/-Inf, NaN, subnormal (-90), underflow (-105),
+    // overflow (90), normal values
+    const float exp_in[] = {+0.0f, -0.0f, inf,   -inf,  nan,   -90.0f,
+                            -105.0f, 90.0f, 1.0f, -1.0f, 10.0f, -10.0f,
+                            0.5f,  -0.5f, 20.0f, -20.0f};
+    for (std::size_t i = 0; i + width <= std::size(exp_in); i += width) {
+      simd_type v(exp_in + i, Kokkos::Experimental::simd_flag_default);
+      simd_type r = Kokkos::exp(v);
+      for (std::size_t l = 0; l < width; ++l) {
+        float ref = std::exp(exp_in[i + l]);
+        if (std::isnan(ref)) {
+          EXPECT_TRUE(std::isnan(r[l]));
+        } else if (std::isinf(ref)) {
+          EXPECT_EQ(r[l], ref);
+        } else {
+          EXPECT_FLOAT_EQ(r[l], ref);
+        }
+      }
+    }
+
+    // tanh edge cases: +/-0 (signbit), +/-Inf, NaN, near-zero (1e-5, 1e-3),
+    // polynomial/rational boundary (0.24, 0.26), saturation (+/-10)
+    const float tanh_in[] = {+0.0f, -0.0f,  inf,    -inf,   nan,    1e-5f,
+                             -1e-5f, 1e-3f, -1e-3f, 0.24f,  -0.24f, 0.26f,
+                             -0.26f, 1.0f,  10.0f,  -10.0f};
+    for (std::size_t i = 0; i + width <= std::size(tanh_in); i += width) {
+      simd_type v(tanh_in + i, Kokkos::Experimental::simd_flag_default);
+      simd_type r = Kokkos::tanh(v);
+      for (std::size_t l = 0; l < width; ++l) {
+        float ref = std::tanh(tanh_in[i + l]);
+        if (std::isnan(ref)) {
+          EXPECT_TRUE(std::isnan(r[l]));
+        } else {
+          EXPECT_FLOAT_EQ(r[l], ref);
+          if (tanh_in[i + l] == 0.0f) {
+            EXPECT_EQ(std::signbit(r[l]), std::signbit(ref));
+          }
+        }
+      }
+    }
+
+    // hypot edge cases: (+/-0, +/-0), (+/-Inf, 1), (+Inf, NaN) -> +Inf,
+    // (NaN, 1) -> NaN, overflow/underflow safety (1e30, 1e-30), normal
+    const float hyp_a[] = {+0.0f, -0.0f, inf,   -inf,  inf,    nan,
+                           1e30f, 1e-30f};
+    const float hyp_b[] = {+0.0f, -0.0f, 1.0f,  1.0f,  nan,    1.0f,
+                           1e30f, 1e-30f};
+    for (std::size_t i = 0; i + width <= std::size(hyp_a); i += width) {
+      simd_type va(hyp_a + i, Kokkos::Experimental::simd_flag_default);
+      simd_type vb(hyp_b + i, Kokkos::Experimental::simd_flag_default);
+      simd_type r = Kokkos::hypot(va, vb);
+      for (std::size_t l = 0; l < width; ++l) {
+        float ref = std::hypot(hyp_a[i + l], hyp_b[i + l]);
+        if (std::isnan(ref)) {
+          EXPECT_TRUE(std::isnan(r[l]));
+        } else if (std::isinf(ref)) {
+          EXPECT_EQ(r[l], ref);
+        } else {
+          EXPECT_FLOAT_EQ(r[l], ref);
+        }
+      }
+    }
+  }
+}
+
+template <typename... Abis>
+void host_check_float_math_edge_cases_all_abis(
+    Kokkos::Experimental::Impl::abi_set<Abis...>) {
+  (host_check_float_math_edge_cases_one_abi<Abis>(), ...);
+}
+
 TEST(KOKKOS_SIMD_TEST_SUITE, host_math_ops) {
   host_check_math_ops_all_abis(test_host_abi_set());
+}
+
+TEST(KOKKOS_SIMD_TEST_SUITE, host_math_ops_edge_cases) {
+  host_check_float_math_edge_cases_all_abis(test_host_abi_set());
 }
 
 KOKKOS_SIMD_DEVICE_TEST(KOKKOS_SIMD_TEST_SUITE, device_math_ops) {

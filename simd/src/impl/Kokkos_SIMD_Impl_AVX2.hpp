@@ -1694,6 +1694,131 @@ struct simd_native_ops<float, simd_abi::avx2_fixed_size<8>, simd_host_tag> {
   KOKKOS_SIMD_IMPL_DEFINE_UNARY_MATH_OP_HOST(vector_type, log, _mm256_log_ps(v))
 #endif
 
+#if defined(__FMA__)
+  static inline __m256 avx2_fma_exp_ps(__m256 x) noexcept {
+    const __m256 lo      = _mm256_set1_ps(-104.0f);
+    const __m256 hi      = _mm256_set1_ps(88.722839f);
+    const __m256 inv_ln2 = _mm256_set1_ps(1.4426950408889634f);
+    const __m256 magic   = _mm256_set1_ps(12582912.0f);
+    const __m256i magic_i = _mm256_set1_epi32(0x4b400000);
+    const __m256 neg_ln2_hi = _mm256_set1_ps(-0.693145751953125f);
+    const __m256 neg_ln2_lo = _mm256_set1_ps(-1.428606765330187e-6f);
+
+    const __m256 xc      = _mm256_min_ps(_mm256_max_ps(x, lo), hi);
+    const __m256 q_magic = _mm256_fmadd_ps(xc, inv_ln2, magic);
+    const __m256 q       = _mm256_sub_ps(q_magic, magic);
+    const __m256i qi =
+        _mm256_sub_epi32(_mm256_castps_si256(q_magic), magic_i);
+
+    // 2-part Cody-Waite range reduction into [-ln(2)/2, ln(2)/2].
+    const __m256 r =
+        _mm256_fmadd_ps(q, neg_ln2_lo, _mm256_fmadd_ps(q, neg_ln2_hi, xc));
+
+    // Degree-5 Estrin polynomial for (exp(r) - 1 - r) / r^2.
+    const __m256 q0 =
+        _mm256_fmadd_ps(r, _mm256_set1_ps(0.1666666716337204f),
+                        _mm256_set1_ps(0.5f));
+    const __m256 q1 =
+        _mm256_fmadd_ps(r, _mm256_set1_ps(0.008333360776305199f),
+                        _mm256_set1_ps(0.041666485369205475f));
+    const __m256 q2 =
+        _mm256_fmadd_ps(r, _mm256_set1_ps(0.00019852761761285365f),
+                        _mm256_set1_ps(0.0013930435525253415f));
+    const __m256 r2 = _mm256_mul_ps(r, r);
+    const __m256 r4 = _mm256_mul_ps(r2, r2);
+    const __m256 p0 =
+        _mm256_fmadd_ps(r4, q2, _mm256_fmadd_ps(r2, q1, q0));
+    const __m256 p =
+        _mm256_add_ps(_mm256_set1_ps(1.0f), _mm256_fmadd_ps(r2, p0, r));
+
+    // Split-exponent 2^qi reconstruction so subnormals down to -104 work cleanly.
+    const __m256i bias = _mm256_set1_epi32(127);
+    const __m256i e1   = _mm256_srai_epi32(qi, 1);
+    const __m256i e2   = _mm256_sub_epi32(qi, e1);
+    const __m256 s1 =
+        _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(e1, bias), 23));
+    const __m256 s2 =
+        _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(e2, bias), 23));
+    __m256 y = _mm256_mul_ps(_mm256_mul_ps(p, s1), s2);
+
+    const __m256 under = _mm256_cmp_ps(x, lo, _CMP_LT_OQ);
+    const __m256 over  = _mm256_cmp_ps(x, hi, _CMP_GT_OQ);
+    const __m256 isnan = _mm256_cmp_ps(x, x, _CMP_UNORD_Q);
+    y = _mm256_blendv_ps(y, _mm256_setzero_ps(), under);
+    y = _mm256_blendv_ps(y, _mm256_set1_ps(INFINITY), over);
+    return _mm256_blendv_ps(y, x, isnan);
+  }
+
+  static inline __m256 avx2_fma_tanh_ps(__m256 x) noexcept {
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    const __m256 ax        = _mm256_andnot_ps(sign_mask, x);
+    const __m256 sign      = _mm256_and_ps(sign_mask, x);
+
+    // Rational path for |x| >= 0.25: (exp(2|x|) - 1) / (exp(2|x|) + 1).
+    const __m256 e2  = avx2_fma_exp_ps(_mm256_add_ps(ax, ax));
+    const __m256 em1 = _mm256_sub_ps(e2, _mm256_set1_ps(1.0f));
+    const __m256 rat =
+        _mm256_div_ps(em1, _mm256_add_ps(em1, _mm256_set1_ps(2.0f)));
+    const __m256 sat =
+        _mm256_cmp_ps(ax, _mm256_set1_ps(9.5f), _CMP_GE_OQ);
+    const __m256 mag = _mm256_blendv_ps(rat, _mm256_set1_ps(1.0f), sat);
+    const __m256 large = _mm256_or_ps(mag, sign);
+
+    // Degree-7 odd polynomial for |x| < 0.25 (avoids cancellation, preserves -0.0).
+    const __m256 x2 = _mm256_mul_ps(x, x);
+    __m256 poly = _mm256_fmadd_ps(
+        x2, _mm256_set1_ps(-0.05396825396825397f),
+        _mm256_set1_ps(0.13333333333333333f));
+    poly = _mm256_fmadd_ps(x2, poly, _mm256_set1_ps(-0.3333333333333333f));
+    const __m256 small_raw =
+        _mm256_fmadd_ps(x, _mm256_mul_ps(x2, poly), x);
+    const __m256 small =
+        _mm256_or_ps(_mm256_andnot_ps(sign_mask, small_raw), sign);
+
+    const __m256 is_small =
+        _mm256_cmp_ps(ax, _mm256_set1_ps(0.25f), _CMP_LT_OQ);
+    const __m256 res   = _mm256_blendv_ps(large, small, is_small);
+    const __m256 isnan = _mm256_cmp_ps(x, x, _CMP_UNORD_Q);
+    return _mm256_blendv_ps(res, x, isnan);
+  }
+
+  static inline __m256 avx2_fma_hypot_ps(__m256 a, __m256 b) noexcept {
+    const __m256 sign_mask = _mm256_set1_ps(-0.0f);
+    const __m256 aa        = _mm256_andnot_ps(sign_mask, a);
+    const __m256 bb        = _mm256_andnot_ps(sign_mask, b);
+    const __m256 mn        = _mm256_min_ps(aa, bb);
+    const __m256 mx        = _mm256_max_ps(aa, bb);
+    const __m256 zero      = _mm256_setzero_ps();
+    const __m256 one       = _mm256_set1_ps(1.0f);
+    const __m256 inf       = _mm256_set1_ps(INFINITY);
+
+    const __m256 is_zero = _mm256_cmp_ps(mx, zero, _CMP_EQ_OQ);
+    const __m256 safe_mx = _mm256_blendv_ps(mx, one, is_zero);
+    const __m256 r       = _mm256_div_ps(mn, safe_mx);
+    const __m256 h =
+        _mm256_mul_ps(safe_mx, _mm256_sqrt_ps(_mm256_fmadd_ps(r, r, one)));
+    __m256 res = _mm256_blendv_ps(h, zero, is_zero);
+
+    const __m256 nan_a  = _mm256_cmp_ps(a, a, _CMP_UNORD_Q);
+    const __m256 nan_b  = _mm256_cmp_ps(b, b, _CMP_UNORD_Q);
+    const __m256 is_nan = _mm256_or_ps(nan_a, nan_b);
+    res                 = _mm256_blendv_ps(res, _mm256_add_ps(a, b), is_nan);
+
+    const __m256 is_inf = _mm256_or_ps(_mm256_cmp_ps(aa, inf, _CMP_EQ_OQ),
+                                       _mm256_cmp_ps(bb, inf, _CMP_EQ_OQ));
+    return _mm256_blendv_ps(res, inf, is_inf);
+  }
+
+#ifndef KOKKOS_HAVE_INTEL_SVML
+  KOKKOS_SIMD_IMPL_DEFINE_UNARY_MATH_OP_HOST(vector_type, exp,
+                                             avx2_fma_exp_ps(v))
+#endif
+  KOKKOS_SIMD_IMPL_DEFINE_UNARY_MATH_OP_HOST(vector_type, tanh,
+                                             avx2_fma_tanh_ps(v))
+  KOKKOS_SIMD_IMPL_DEFINE_BINARY_MATH_OP_HOST(vector_type, hypot,
+                                              avx2_fma_hypot_ps(lhs, rhs))
+#endif
+
   KOKKOS_SIMD_IMPL_DEFINE_TERNARY_MATH_OP_HOST(vector_type, fma,
                                                _mm256_fmadd_ps(a, b, c))
 
