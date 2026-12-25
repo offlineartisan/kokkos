@@ -69,20 +69,32 @@ pub fn kokkos_exp_f32x8(x: f32x8) -> f32x8 {
     let under = x.simd_lt(lo);
     let over = x.simd_gt(hi);
     let y0 = under.select(f32x8::splat(0.0f32), y);
-    over.select(f32x8::splat(f32::INFINITY), y0)
+    let res = over.select(f32x8::splat(f32::INFINITY), y0);
+    x.simd_ne(x).select(x, res)
 }
 
 /// Scalar binary32 `tanh(x)` reusing `kokkos_exp_scalar` and `dsp_core::tanh_rational32`.
 #[inline(always)]
 pub fn kokkos_tanh_scalar(x: f32) -> f32 {
+    if x != x {
+        return x;
+    }
     let ax = x.abs();
+    if ax < 0.0625f32 {
+        let x2 = dsp_core::mul32(ax, ax);
+        let small = ax.mul_add(
+            dsp_core::mul32(x2, x2.mul_add(0.13333334f32, -0.33333334f32)),
+            ax,
+        );
+        return small.copysign(x);
+    }
     if ax >= 9.5f32 {
-        return if x < 0.0f32 { -1.0f32 } else { 1.0f32 };
+        return 1.0f32.copysign(x);
     }
     let e2 = kokkos_exp_scalar(dsp_core::add32(ax, ax));
     let em1 = dsp_core::sub32(e2, 1.0f32);
     let t = dsp_core::tanh_rational32(em1);
-    if x < 0.0f32 { -t } else { t }
+    t.copysign(x)
 }
 
 /// 8-wide AVX2+FMA `tanh(x)` reusing `kokkos_exp_f32x8` and `dsp_core::tanh_rational_f32x8`.
@@ -93,9 +105,18 @@ pub fn kokkos_tanh_f32x8(x: f32x8) -> f32x8 {
     let em1 = e2 - f32x8::splat(1.0f32);
     let t = dsp_core::tanh_rational_f32x8(em1);
     let sat = ax.simd_ge(f32x8::splat(9.5f32));
-    let mag = sat.select(f32x8::splat(1.0f32), t);
+    let mag_hi = sat.select(f32x8::splat(1.0f32), t);
+    let x2 = ax * ax;
+    let small_mag = ax.mul_add(
+        x2 * x2.mul_add(f32x8::splat(0.13333334f32), f32x8::splat(-0.33333334f32)),
+        ax,
+    );
+    let is_small = ax.simd_lt(f32x8::splat(0.0625f32));
+    let mag = is_small.select(small_mag, mag_hi);
     let neg = x.simd_lt(f32x8::splat(0.0f32));
-    neg.select(-mag, mag)
+    let signed = neg.select(-mag, mag);
+    let res = x.simd_eq(f32x8::splat(0.0f32)).select(x, signed);
+    x.simd_ne(x).select(x, res)
 }
 
 /// Scalar binary32 `hypot(a, b)` reusing `dsp_core::hypot_core_fma32`.
@@ -103,6 +124,12 @@ pub fn kokkos_tanh_f32x8(x: f32x8) -> f32x8 {
 pub fn kokkos_hypot_scalar(a: f32, b: f32) -> f32 {
     let aa = a.abs();
     let bb = b.abs();
+    if aa == f32::INFINITY || bb == f32::INFINITY {
+        return f32::INFINITY;
+    }
+    if a != a || b != b {
+        return f32::NAN;
+    }
     let (mn, mx) = if aa < bb { (aa, bb) } else { (bb, aa) };
     if mx == 0.0f32 {
         return 0.0f32;
@@ -120,7 +147,12 @@ pub fn kokkos_hypot_f32x8(a: f32x8, b: f32x8) -> f32x8 {
     let z = mx.simd_eq(f32x8::splat(0.0f32));
     let safe_mx = z.select(f32x8::splat(1.0f32), mx);
     let h = dsp_core::hypot_core_fma_f32x8(mn, safe_mx);
-    z.select(f32x8::splat(0.0f32), h)
+    let h0 = z.select(f32x8::splat(0.0f32), h);
+    let nan_mask = a.simd_ne(a) | b.simd_ne(b);
+    let h1 = nan_mask.select(f32x8::splat(f32::NAN), h0);
+    let inf = f32x8::splat(f32::INFINITY);
+    let inf_mask = aa.simd_eq(inf) | bb.simd_eq(inf);
+    inf_mask.select(inf, h1)
 }
 
 /// Slice-level AVX2+FMA `exp` for Kokkos SIMD (`extern "C"` bridge).

@@ -98,18 +98,27 @@ inline __m256 exp_f32x8(__m256 x) noexcept {
     __m256 under = _mm256_cmp_ps(x, lo, _CMP_LT_OQ);
     __m256 over = _mm256_cmp_ps(x, hi, _CMP_GT_OQ);
     __m256 y0 = _mm256_blendv_ps(y, _mm256_setzero_ps(), under);
-    return _mm256_blendv_ps(y0, _mm256_set1_ps(std::numeric_limits<float>::infinity()), over);
+    __m256 res = _mm256_blendv_ps(y0, _mm256_set1_ps(std::numeric_limits<float>::infinity()), over);
+    return _mm256_blendv_ps(res, x, _mm256_cmp_ps(x, x, _CMP_UNORD_Q));
 }
 
 inline float tanh_scalar(float x) noexcept {
+    if (std::isnan(x)) {
+        return x;
+    }
     float ax = std::fabs(x);
+    if (ax < 0.0625f) {
+        float x2 = ax * ax;
+        float small = std::fma(ax, x2 * std::fma(x2, 0.13333334f, -0.33333334f), ax);
+        return std::copysign(small, x);
+    }
     if (ax >= 9.5f) {
-        return x < 0.0f ? -1.0f : 1.0f;
+        return std::copysign(1.0f, x);
     }
     float e2 = exp_scalar(ax + ax);
     float em1 = e2 - 1.0f;
     float t = em1 / (em1 + 2.0f);
-    return x < 0.0f ? -t : t;
+    return std::copysign(t, x);
 }
 
 inline __m256 tanh_f32x8(__m256 x) noexcept {
@@ -123,14 +132,30 @@ inline __m256 tanh_f32x8(__m256 x) noexcept {
     __m256 t = _mm256_div_ps(em1, _mm256_add_ps(em1, two));
 
     __m256 sat = _mm256_cmp_ps(ax, _mm256_set1_ps(9.5f), _CMP_GE_OQ);
-    __m256 mag = _mm256_blendv_ps(t, one, sat);
-    __m256 neg = _mm256_cmp_ps(x, _mm256_setzero_ps(), _CMP_LT_OQ);
-    return _mm256_blendv_ps(mag, _mm256_xor_ps(mag, sign_mask), neg);
+    __m256 mag_hi = _mm256_blendv_ps(t, one, sat);
+
+    __m256 x2 = _mm256_mul_ps(ax, ax);
+    __m256 small_mag = _mm256_fmadd_ps(
+        ax,
+        _mm256_mul_ps(x2, _mm256_fmadd_ps(x2, _mm256_set1_ps(0.13333334f), _mm256_set1_ps(-0.33333334f))),
+        ax);
+    __m256 is_small = _mm256_cmp_ps(ax, _mm256_set1_ps(0.0625f), _CMP_LT_OQ);
+    __m256 mag = _mm256_blendv_ps(mag_hi, small_mag, is_small);
+
+    __m256 res = _mm256_or_ps(mag, _mm256_and_ps(x, sign_mask));
+    return _mm256_blendv_ps(res, x, _mm256_cmp_ps(x, x, _CMP_UNORD_Q));
 }
 
 inline float hypot_scalar(float a, float b) noexcept {
     float aa = std::fabs(a);
     float bb = std::fabs(b);
+    const float inf = std::numeric_limits<float>::infinity();
+    if (aa == inf || bb == inf) {
+        return inf;
+    }
+    if (std::isnan(a) || std::isnan(b)) {
+        return std::numeric_limits<float>::quiet_NaN();
+    }
     float mn = aa < bb ? aa : bb;
     float mx = aa < bb ? bb : aa;
     if (mx == 0.0f) {
@@ -144,6 +169,7 @@ inline __m256 hypot_f32x8(__m256 a, __m256 b) noexcept {
     const __m256 sign_mask = _mm256_set1_ps(-0.0f);
     const __m256 zero = _mm256_setzero_ps();
     const __m256 one = _mm256_set1_ps(1.0f);
+    const __m256 inf = _mm256_set1_ps(std::numeric_limits<float>::infinity());
 
     __m256 aa = _mm256_andnot_ps(sign_mask, a);
     __m256 bb = _mm256_andnot_ps(sign_mask, b);
@@ -153,7 +179,17 @@ inline __m256 hypot_f32x8(__m256 a, __m256 b) noexcept {
     __m256 safe_mx = _mm256_blendv_ps(mx, one, z);
     __m256 q = _mm256_div_ps(mn, safe_mx);
     __m256 h = _mm256_mul_ps(safe_mx, _mm256_sqrt_ps(_mm256_fmadd_ps(q, q, one)));
-    return _mm256_blendv_ps(h, zero, z);
+    __m256 h0 = _mm256_blendv_ps(h, zero, z);
+
+    __m256 nan_mask = _mm256_or_ps(
+        _mm256_cmp_ps(a, a, _CMP_UNORD_Q),
+        _mm256_cmp_ps(b, b, _CMP_UNORD_Q));
+    __m256 h1 = _mm256_blendv_ps(h0, _mm256_set1_ps(std::numeric_limits<float>::quiet_NaN()), nan_mask);
+
+    __m256 inf_mask = _mm256_or_ps(
+        _mm256_cmp_ps(aa, inf, _CMP_EQ_OQ),
+        _mm256_cmp_ps(bb, inf, _CMP_EQ_OQ));
+    return _mm256_blendv_ps(h1, inf, inf_mask);
 }
 
 } // namespace detail

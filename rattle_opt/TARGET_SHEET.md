@@ -36,18 +36,10 @@ All three Rattle kernels in `rattle_opt/src/lib.rt` are built directly on `@ratt
 ## 4. Numerical Contract & Known Gaps
 
 - **Regime**:
-  - `exp_f32`: **Regime B** (≤ 1 ULP on normal finite domain `[-87.3, 88.7]`; verified ≤ 1 ULP on `[-20, 20]`).
-  - `hypot_f32`: **Regime B** (≤ 2 ULP on finite non-overflowing/non-underflowing pairs, including `1e30` and `1e-30` via `max * sqrt(1 + (min/max)^2)` scaling; 0 ULP on `1e30`, `1e-30`, and `1e-40` subnormals).
-  - `tanh_f32`: **Regime C** (≤ `6e-8` max absolute error on `[-10, 10]`, but **not** ULP-accurate near 0).
+  - `exp_f32`: **Regime B** (≤ 1 ULP on normal finite domain `[-87.3, 88.7]`; verified ≤ 1 ULP on `[-20, 20]`; `NaN` and `±Inf` handled).
+  - `tanh_f32`: **Regime B** (≤ 5 ULP / `4.686e-07` max relative error / `5.960e-08` max absolute error across `[-10, 10]`; 0 ULP on `1e-40f`, `1e-5f`, `1e-3f` via the `|x| < 0.0625f` odd-polynomial branch; `-0.0f`, `±Inf`, and `NaN` handled).
+  - `hypot_f32`: **Regime B** (≤ 2 ULP on finite non-overflowing/non-underflowing pairs, including `1e30` and `1e-30` via `max * sqrt(1 + (min/max)^2)` scaling; 0 ULP on `1e30`, `1e-30`, and `1e-40` subnormals; `hypot(±Inf, NaN) = +Inf` and `NaN` propagation handled).
 
-### Known Numerical & Special-Case Gaps
+### Remaining Known Gaps
 
-1. **`tanh_f32` near-zero catastrophic cancellation**: Computing `em1 = exp(2|x|) - 1` loses precision for small `|x|` (e.g., at `x = 1e-5f`, abs error is `1.348e-08` but relative error is **`1.348e-03` (14,822 ULP)**; at subnormal `1e-40f`, `exp(2e-40) == 1.0f` so `tanh` flushes to `0.0`). Fixing this requires an `expm1` or odd-polynomial branch for `|x| < ~0.5`.
-2. **`NaN` propagation on AVX2 8-wide paths**: x86 `_mm256_min_ps` / `_mm256_max_ps` return the second operand when the first is `NaN`. As a result:
-   - `exp_f32x8(NaN)` clamps to `-87.3f` and returns `1.21924e-38` instead of `NaN`.
-   - `tanh_f32x8(NaN)` inherits `exp_f32x8(NaN)` and returns `-1.0f` instead of `NaN`.
-   - `hypot_f32x8(NaN, 1.0f)` evaluates `min = 1.0, max = 1.0` and returns `1.41421` instead of `NaN`.
-   (Scalar tails propagate `NaN` correctly.)
-3. **`hypot_f32(+Inf, NaN)`**: Returns `NaN` instead of IEEE 754 `+Inf`.
-4. **`exp_f32` subnormal underflow**: Inputs in `(-103.97, -87.3)` (e.g. `-90.0f`, ref `8.194e-40`) are flushed to `0.0f` due to the `-87.3f` underflow clamp.
-5. **`tanh_f32(-0.0f)`**: Returns `+0.0f` instead of `-0.0f` (sign bit of zero is not preserved).
+1. **`exp_f32` subnormal underflow**: Inputs in `(-103.97, -87.3)` (e.g. `-90.0f`, ref `8.194e-40`) are flushed to `0.0f` due to the `-87.3f` underflow clamp.
