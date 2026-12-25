@@ -55,3 +55,11 @@ g++ -O3 -march=native -std=c++17 rattle_opt/backport/test_backport.cpp -o /tmp/t
 | `kokkos_simd_exp_f32` | 2.577 | 0.268 | **9.60x** | 3.200e+01 | 1.192e-07 | 1 |
 | `kokkos_simd_tanh_f32` | 3.452 | 0.420 | **8.22x** | 5.960e-08 | 1.454e-04 | 1453 |
 | `kokkos_simd_hypot_f32` | 2.571 | 0.212 | **12.15x** | 1.221e-04 | 1.632e-07 | 2 |
+
+## Edge-Case & Numerical Audit
+
+The backport harness (`rattle_opt/backport/test_backport.cpp`) also runs an edge-case audit across `±0.0`, `±Inf`, `NaN`, subnormals (`1e-40f`, `-90.0f`), near-zero `tanh` (`1e-5f`, `1e-3f`), and overflow/underflow `hypot` (`1e30f`, `1e-30f`). See `rattle_opt/TARGET_SHEET.md` for the full numerical contract.
+
+- **`exp_f32`**: `±0.0`, `±Inf`, `1e-40f` subnormal, and `90.0f` overflow all **PASS** (0 ULP). `-90.0f` underflows to `0.0` (ref `8.194e-40`, flushed by the `-87.3f` clamp). **`NaN` FAIL on AVX2 8-wide** (`1.21924e-38` instead of `NaN` due to x86 `vmaxps` operand semantics; scalar tail returns `NaN`).
+- **`tanh_f32`**: `+0.0`, `±Inf`, and `1e-3f` (3 ULP, `3.492e-07` rel err) **PASS**. `-0.0f` returns `+0.0f`. **Near-zero cancellation**: at `1e-5f`, abs err is `1.348e-08` but rel err is **`1.348e-03` (14,822 ULP)** due to `exp(2|x|) - 1`; `1e-40f` flushes to `0.0`. **`NaN` FAIL on AVX2 8-wide** (`-1.0f` instead of `NaN`; scalar tail returns `NaN`).
+- **`hypot_f32`**: `(±0, ±0)`, `(±Inf, 1)`, `subnormal (1e-40, 1e-40)`, `large (1e30, 1e30)`, and `small (1e-30, 1e-30)` all **PASS** (0 ULP, no overflow/underflow). **`(+Inf, NaN)` FAIL** (returns `NaN` instead of `+Inf`). **`(NaN, 1)` FAIL on AVX2 8-wide** (returns `1.41421` instead of `NaN` due to x86 `vminps`/`vmaxps`; scalar tail returns `NaN`).

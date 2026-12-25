@@ -6,6 +6,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -102,6 +103,121 @@ static void backport_tanh_loop(const float* __restrict inp, float* __restrict ou
 __attribute__((noinline))
 static void backport_hypot_loop(const float* __restrict a, const float* __restrict b, float* __restrict out, size_t n) {
     kokkos_simd_backport::kokkos_simd_hypot_f32(a, b, out, n);
+}
+
+static void run_edge_case_audit() {
+    const float pos_zero = +0.0f;
+    const float neg_zero = -0.0f;
+    const float pos_inf  =  std::numeric_limits<float>::infinity();
+    const float neg_inf  = -std::numeric_limits<float>::infinity();
+    const float qnan     =  std::numeric_limits<float>::quiet_NaN();
+
+    auto fmt_status_unary = [](float ref, float got, uint32_t ulp_tol, double abs_tol) -> const char* {
+        if (std::isnan(ref)) return std::isnan(got) ? "PASS" : "FAIL(NaN)";
+        if (std::isinf(ref)) return (std::isinf(got) && std::signbit(ref) == std::signbit(got)) ? "PASS" : "FAIL(Inf)";
+        if (std::isnan(got) || std::isinf(got)) return "FAIL(non-finite)";
+        uint32_t u = ulp_diff(ref, got);
+        double ae = std::fabs(static_cast<double>(got) - static_cast<double>(ref));
+        if (u <= ulp_tol) return "PASS";
+        if (ae <= abs_tol) return "WARN(abs-only)";
+        return "FAIL";
+    };
+
+    std::printf("\n=== Edge-Case & Numerical Audit (SIMD 8-wide + Scalar tail) ===\n");
+
+    // 1. exp edge cases
+    struct UnaryCase { const char* name; float x; };
+    const UnaryCase exp_cases[] = {
+        {"+0.0",       pos_zero},
+        {"-0.0",       neg_zero},
+        {"+Inf",       pos_inf},
+        {"-Inf",       neg_inf},
+        {"NaN",        qnan},
+        {"subnormal",  1e-40f},
+        {"underflow", -90.0f},
+        {"overflow",   90.0f},
+    };
+    std::printf("\n[exp_f32]\n");
+    std::printf("%-12s | %12s | %12s | %12s | %10s | %10s | %7s | %s\n",
+                "Case", "Ref", "SIMD(8w)", "ScalarTail", "AbsErr", "RelErr", "ULP", "Status");
+    std::printf("-------------+--------------+--------------+--------------+------------+------------+---------+----------------\n");
+    for (const auto& c : exp_cases) {
+        float in_vec[8] = {c.x, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float out_vec[8] = {};
+        float out_sc = 0.0f;
+        backport_exp_loop(in_vec, out_vec, 8);
+        backport_exp_loop(&c.x, &out_sc, 1);
+        float ref = std::expf(c.x);
+        double ae = std::fabs(static_cast<double>(out_vec[0]) - static_cast<double>(ref));
+        double re = (ref != 0.0f && std::isfinite(ref)) ? ae / std::fabs(static_cast<double>(ref)) : ae;
+        uint32_t ulp = ulp_diff(ref, out_vec[0]);
+        const char* st = fmt_status_unary(ref, out_vec[0], 1, 1e-6);
+        std::printf("%-12s | %12.6g | %12.6g | %12.6g | %10.3e | %10.3e | %7u | %s\n",
+                    c.name, ref, out_vec[0], out_sc, ae, re, ulp, st);
+    }
+
+    // 2. tanh edge cases
+    const UnaryCase tanh_cases[] = {
+        {"+0.0",       pos_zero},
+        {"-0.0",       neg_zero},
+        {"+Inf",       pos_inf},
+        {"-Inf",       neg_inf},
+        {"NaN",        qnan},
+        {"subnormal",  1e-40f},
+        {"near0 1e-5", 1e-5f},
+        {"near0 1e-3", 1e-3f},
+    };
+    std::printf("\n[tanh_f32]\n");
+    std::printf("%-12s | %12s | %12s | %12s | %10s | %10s | %7s | %s\n",
+                "Case", "Ref", "SIMD(8w)", "ScalarTail", "AbsErr", "RelErr", "ULP", "Status");
+    std::printf("-------------+--------------+--------------+--------------+------------+------------+---------+----------------\n");
+    for (const auto& c : tanh_cases) {
+        float in_vec[8] = {c.x, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float out_vec[8] = {};
+        float out_sc = 0.0f;
+        backport_tanh_loop(in_vec, out_vec, 8);
+        backport_tanh_loop(&c.x, &out_sc, 1);
+        float ref = std::tanhf(c.x);
+        double ae = std::fabs(static_cast<double>(out_vec[0]) - static_cast<double>(ref));
+        double re = (ref != 0.0f && std::isfinite(ref)) ? ae / std::fabs(static_cast<double>(ref)) : ae;
+        uint32_t ulp = ulp_diff(ref, out_vec[0]);
+        const char* st = fmt_status_unary(ref, out_vec[0], 4, 1e-6);
+        std::printf("%-12s | %12.6g | %12.6g | %12.6g | %10.3e | %10.3e | %7u | %s\n",
+                    c.name, ref, out_vec[0], out_sc, ae, re, ulp, st);
+    }
+
+    // 3. hypot edge cases
+    struct BinaryCase { const char* name; float a; float b; };
+    const BinaryCase hypot_cases[] = {
+        {"(+0,+0)",     pos_zero, pos_zero},
+        {"(-0,-0)",     neg_zero, neg_zero},
+        {"(+Inf,1)",    pos_inf,  1.0f},
+        {"(-Inf,1)",    neg_inf,  1.0f},
+        {"(+Inf,NaN)",  pos_inf,  qnan},
+        {"(NaN,1)",     qnan,     1.0f},
+        {"subnormal",   1e-40f,   1e-40f},
+        {"large 1e30",  1e30f,    1e30f},
+        {"small 1e-30", 1e-30f,   1e-30f},
+    };
+    std::printf("\n[hypot_f32]\n");
+    std::printf("%-12s | %12s | %12s | %12s | %10s | %10s | %7s | %s\n",
+                "Case", "Ref", "SIMD(8w)", "ScalarTail", "AbsErr", "RelErr", "ULP", "Status");
+    std::printf("-------------+--------------+--------------+--------------+------------+------------+---------+----------------\n");
+    for (const auto& c : hypot_cases) {
+        float a_vec[8] = {c.a, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float b_vec[8] = {c.b, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        float out_vec[8] = {};
+        float out_sc = 0.0f;
+        backport_hypot_loop(a_vec, b_vec, out_vec, 8);
+        backport_hypot_loop(&c.a, &c.b, &out_sc, 1);
+        float ref = std::hypotf(c.a, c.b);
+        double ae = std::fabs(static_cast<double>(out_vec[0]) - static_cast<double>(ref));
+        double re = (ref != 0.0f && std::isfinite(ref)) ? ae / std::fabs(static_cast<double>(ref)) : ae;
+        uint32_t ulp = ulp_diff(ref, out_vec[0]);
+        const char* st = fmt_status_unary(ref, out_vec[0], 2, 1e-6);
+        std::printf("%-12s | %12.6g | %12.6g | %12.6g | %10.3e | %10.3e | %7u | %s\n",
+                    c.name, ref, out_vec[0], out_sc, ae, re, ulp, st);
+    }
 }
 
 int main() {
@@ -201,5 +317,6 @@ int main() {
         return 1;
     }
     std::printf("\nAll accuracy and tail-length checks PASSED.\n");
+    run_edge_case_audit();
     return 0;
 }
