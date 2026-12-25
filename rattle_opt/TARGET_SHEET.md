@@ -31,7 +31,7 @@ All four Rattle kernels in `rattle_opt/src/lib.rt` are built directly on `@rattl
 | Kernel | Reused `dsp_core` primitives |
 | :--- | :--- |
 | `kokkos_simd_exp_f32` | `cw_reduce_fma32`, `cw_reduce_fma_f32x8`, `exp_estrin5_fma32`, `exp_estrin5_fma_f32x8`, `pow2i_f32`, `pow2i_f32x8`, `f32x8_to_i32x8`, `mul32` |
-| `kokkos_simd_tanh_f32` | `kokkos_exp_scalar` / `kokkos_exp_f32x8`, `tanh_rational32`, `tanh_rational_f32x8`, `add32`, `sub32` |
+| `kokkos_simd_tanh_f32` | `cw_reduce_fma32`, `cw_reduce_fma_f32x8`, `pow2i_f32`, `pow2i_f32x8`, `f32x8_to_i32x8`, `tanh_rational32`, `tanh_rational_f32x8`, `add32`, `sub32`, `mul32` |
 | `kokkos_simd_hypot_f32` | `hypot_core_fma32`, `hypot_core_fma_f32x8` |
 | `kokkos_simd_softmax_f32` | `kokkos_exp_scalar` / `kokkos_exp_f32x8`, `add32`, `sub32`, `mul32`, `div32` |
 
@@ -39,7 +39,7 @@ All four Rattle kernels in `rattle_opt/src/lib.rt` are built directly on `@rattl
 
 - **Regime**:
   - `exp_f32`: **Regime B** (≤ 1 ULP on normal finite domain `[-87.3, 88.7]`; verified ≤ 1 ULP on `[-20, 20]`; `NaN` and `±Inf` handled).
-  - `tanh_f32`: **Regime B** (≤ 5 ULP / `4.686e-07` max relative error / `5.960e-08` max absolute error across `[-10, 10]`; 0 ULP on `1e-40f`, `1e-5f`, `1e-3f` via the `|x| < 0.0625f` odd-polynomial branch; `-0.0f`, `±Inf`, and `NaN` handled).
+  - `tanh_f32`: **Regime B** (≤ 2 ULP / `1.563e-07` max relative error / `5.960e-08` max absolute error across `[-10, 10]`; 0 ULP on `1e-40f`, `1e-5f`, `1e-3f` via direct `expm1(2|x|) / (expm1(2|x|) + 2)` with `|x|` clamped to `9.5f`; `-0.0f`, `±Inf`, and `NaN` handled).
   - `hypot_f32`: **Regime B** (≤ 2 ULP on finite non-overflowing/non-underflowing pairs, including `1e30` and `1e-30` via `max * sqrt(1 + (min/max)^2)` scaling; 0 ULP on `1e30`, `1e-30`, and `1e-40` subnormals; `hypot(±Inf, NaN) = +Inf` and `NaN` propagation handled).
   - `softmax_f32`: **Regime B** (numerically stable `max`-shifted softmax; max probability error `4.098e-08` and max `|sum(p) - 1.0| = 1.641e-07` Rattle / `1.735e-07` backport on batched `128 × 512` logits in `[-10, 10]`; handles `n == 0` early return and arbitrary tail lengths).
 

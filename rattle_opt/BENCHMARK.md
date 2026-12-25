@@ -26,15 +26,15 @@ Input domains (`N = 65536` floats, deterministic `std::mt19937(42)`, 20 warmup i
 
 | Kernel | Scalar (ns/elem) | Rattle AVX2+FMA (ns/elem) | Speedup | Max Abs Error | Max Rel Error | Max ULP |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `kokkos_simd_exp_f32` | 2.168 | 0.375 | **5.78x** | 3.200e+01 | 1.183e-07 | 1 |
-| `kokkos_simd_tanh_f32` | 3.274 | 0.805 | **4.07x** | 5.960e-08 | 4.686e-07 | 5 |
-| `kokkos_simd_hypot_f32` | 2.159 | 0.279 | **7.74x** | 1.221e-04 | 1.632e-07 | 2 |
-| `kokkos_simd_softmax_f32` (`128 × 512`) | 2.795 | 0.545 | **5.13x** | 4.098e-08 | 1.138e-06 | 18 |
+| `kokkos_simd_exp_f32` | 2.205 | 0.383 | **5.76x** | 3.200e+01 | 1.183e-07 | 1 |
+| `kokkos_simd_tanh_f32` | 3.281 | 0.463 | **7.08x** | 5.960e-08 | 1.563e-07 | 2 |
+| `kokkos_simd_hypot_f32` | 2.200 | 0.285 | **7.73x** | 1.221e-04 | 1.632e-07 | 2 |
+| `kokkos_simd_softmax_f32` (`128 × 512`) | 2.838 | 0.554 | **5.12x** | 4.098e-08 | 1.138e-06 | 18 |
 
 ### Accuracy Notes
 
 - `kokkos_simd_exp_f32`: Within **1 ULP** (`1.183e-07` max relative error) across `[-20, 20]`.
-- `kokkos_simd_tanh_f32`: Within **5 ULP** (`4.686e-07` max relative error, `5.960e-08` max absolute error) across `[-10, 10]`, using an odd polynomial branch for `|x| < 0.0625f` to eliminate near-zero cancellation and preserve `-0.0f`.
+- `kokkos_simd_tanh_f32`: Within **2 ULP** (`1.563e-07` max relative error, `5.960e-08` max absolute error) across `[-10, 10]`, using a single-path direct `expm1(2|x|) / (expm1(2|x|) + 2)` formulation (`|x|` clamped to `9.5f`, single `pow2i` shift, degree-5 Estrin polynomial for `exp(r) - 1`) that eliminates near-zero cancellation and preserves `-0.0f` without a separate small-`|x|` branch.
 - `kokkos_simd_hypot_f32`: Within **2 ULP** (`1.632e-07` max relative error) across `[-1000, 1000]^2`.
 - `kokkos_simd_softmax_f32` (`128 × 512` Transformer Softmax): Max probability error **`4.098e-08`** (`1.138e-06` max relative error) and max row normalization error **`|sum(p) - 1.0| = 1.641e-07`** across all 128 rows.
 
@@ -55,10 +55,10 @@ g++ -O3 -march=native -std=c++17 rattle_opt/backport/test_backport.cpp -o /tmp/t
 
 | Kernel | Scalar (ns/elem) | C++ AVX2+FMA Backport (ns/elem) | Speedup | Max Abs Error | Max Rel Error | Max ULP |
 | :--- | ---: | ---: | ---: | ---: | ---: | ---: |
-| `kokkos_simd_exp_f32` | 2.165 | 0.284 | **7.62x** | 3.200e+01 | 1.192e-07 | 1 |
-| `kokkos_simd_tanh_f32` | 3.266 | 0.540 | **6.05x** | 5.960e-08 | 4.686e-07 | 5 |
-| `kokkos_simd_hypot_f32` | 2.550 | 0.238 | **10.69x** | 1.221e-04 | 1.632e-07 | 2 |
-| `kokkos_simd_softmax_f32` (`128 × 512`) | 2.798 | 0.378 | **7.40x** | 4.098e-08 | 1.124e-06 | 18 |
+| `kokkos_simd_exp_f32` | 2.388 | 0.291 | **8.21x** | 3.200e+01 | 1.192e-07 | 1 |
+| `kokkos_simd_tanh_f32` | 3.303 | 0.293 | **11.29x** | 5.960e-08 | 1.563e-07 | 2 |
+| `kokkos_simd_hypot_f32` | 2.602 | 0.241 | **10.78x** | 1.221e-04 | 1.632e-07 | 2 |
+| `kokkos_simd_softmax_f32` (`128 × 512`) | 2.844 | 0.385 | **7.39x** | 4.098e-08 | 1.124e-06 | 18 |
 
 - Backport `kokkos_simd_softmax_f32` max row normalization error across 128 rows: **`|sum(p) - 1.0| = 1.735e-07`**.
 

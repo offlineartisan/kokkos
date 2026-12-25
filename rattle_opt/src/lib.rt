@@ -73,48 +73,58 @@ pub fn kokkos_exp_f32x8(x: f32x8) -> f32x8 {
     x.simd_ne(x).select(x, res)
 }
 
-/// Scalar binary32 `tanh(x)` reusing `kokkos_exp_scalar` and `dsp_core::tanh_rational32`.
+/// Scalar binary32 `tanh(x)` via direct `expm1(2|x|) / (expm1(2|x|) + 2)`.
 #[inline(always)]
 pub fn kokkos_tanh_scalar(x: f32) -> f32 {
     if x != x {
         return x;
     }
     let ax = x.abs();
-    if ax < 0.0625f32 {
-        let x2 = dsp_core::mul32(ax, ax);
-        let small = ax.mul_add(
-            dsp_core::mul32(x2, x2.mul_add(0.13333334f32, -0.33333334f32)),
-            ax,
-        );
-        return small.copysign(x);
-    }
-    if ax >= 9.5f32 {
-        return 1.0f32.copysign(x);
-    }
-    let e2 = kokkos_exp_scalar(dsp_core::add32(ax, ax));
-    let em1 = dsp_core::sub32(e2, 1.0f32);
-    let t = dsp_core::tanh_rational32(em1);
-    t.copysign(x)
+    let xc = if ax < 9.5f32 { ax } else { 9.5f32 };
+    let t = dsp_core::add32(xc, xc);
+    let q = dsp_core::mul32(t, INV_LN2).round_ties_even();
+    let qi = Simd::<f32, 1>::splat(q).cast::<i32>().to_array()[0];
+    let pow2q = dsp_core::pow2i_f32(qi);
+    let r = dsp_core::cw_reduce_fma32(t, q, NEG_LN2_HI, NEG_LN2_LO);
+    let r2 = dsp_core::mul32(r, r);
+    let r4 = dsp_core::mul32(r2, r2);
+    let q0 = r.mul_add(EXP_C1, EXP_C0);
+    let q1 = r.mul_add(EXP_C3, EXP_C2);
+    let q2 = r.mul_add(EXP_C5, EXP_C4);
+    let p = r4.mul_add(q2, r2.mul_add(q1, q0));
+    let y = r2.mul_add(p, r);
+    let em1 = y.mul_add(pow2q, dsp_core::sub32(pow2q, 1.0f32));
+    let z = dsp_core::tanh_rational32(em1);
+    z.copysign(x)
 }
 
-/// 8-wide AVX2+FMA `tanh(x)` reusing `kokkos_exp_f32x8` and `dsp_core::tanh_rational_f32x8`.
+/// 8-wide AVX2+FMA `tanh(x)` via direct `expm1(2|x|) / (expm1(2|x|) + 2)`.
 #[inline(always)]
 pub fn kokkos_tanh_f32x8(x: f32x8) -> f32x8 {
     let ax = x.abs();
-    let e2 = kokkos_exp_f32x8(ax + ax);
-    let em1 = e2 - f32x8::splat(1.0f32);
-    let t = dsp_core::tanh_rational_f32x8(em1);
-    let sat = ax.simd_ge(f32x8::splat(9.5f32));
-    let mag_hi = sat.select(f32x8::splat(1.0f32), t);
-    let x2 = ax * ax;
-    let small_mag = ax.mul_add(
-        x2 * x2.mul_add(f32x8::splat(0.13333334f32), f32x8::splat(-0.33333334f32)),
-        ax,
+    let xc = ax.simd_min(f32x8::splat(9.5f32));
+    let t = xc + xc;
+    let q_magic = t.mul_add(f32x8::splat(INV_LN2), f32x8::splat(MAGIC_F32));
+    let q = q_magic - f32x8::splat(MAGIC_F32);
+    let qi = dsp_core::f32x8_to_i32x8(q_magic) - i32x8::splat(MAGIC_I32);
+    let pow2q = dsp_core::pow2i_f32x8(qi);
+    let r = dsp_core::cw_reduce_fma_f32x8(
+        t,
+        q,
+        f32x8::splat(NEG_LN2_HI),
+        f32x8::splat(NEG_LN2_LO),
     );
-    let is_small = ax.simd_lt(f32x8::splat(0.0625f32));
-    let mag = is_small.select(small_mag, mag_hi);
+    let r2 = r * r;
+    let r4 = r2 * r2;
+    let q0 = r.mul_add(f32x8::splat(EXP_C1), f32x8::splat(EXP_C0));
+    let q1 = r.mul_add(f32x8::splat(EXP_C3), f32x8::splat(EXP_C2));
+    let q2 = r.mul_add(f32x8::splat(EXP_C5), f32x8::splat(EXP_C4));
+    let p = r4.mul_add(q2, r2.mul_add(q1, q0));
+    let y = r2.mul_add(p, r);
+    let em1 = y.mul_add(pow2q, pow2q - f32x8::splat(1.0f32));
+    let z = dsp_core::tanh_rational_f32x8(em1);
     let neg = x.simd_lt(f32x8::splat(0.0f32));
-    let signed = neg.select(-mag, mag);
+    let signed = neg.select(-z, z);
     let res = x.simd_eq(f32x8::splat(0.0f32)).select(x, signed);
     x.simd_ne(x).select(x, res)
 }

@@ -108,43 +108,55 @@ inline float tanh_scalar(float x) noexcept {
         return x;
     }
     float ax = std::fabs(x);
-    if (ax < 0.0625f) {
-        float x2 = ax * ax;
-        float small = std::fma(ax, x2 * std::fma(x2, 0.13333334f, -0.33333334f), ax);
-        return std::copysign(small, x);
-    }
-    if (ax >= 9.5f) {
-        return std::copysign(1.0f, x);
-    }
-    float e2 = exp_scalar(ax + ax);
-    float em1 = e2 - 1.0f;
-    float t = em1 / (em1 + 2.0f);
-    return std::copysign(t, x);
+    float xc = ax < 9.5f ? ax : 9.5f;
+    float t = xc + xc;
+    float q = std::nearbyint(t * INV_LN2);
+    int32_t qi = static_cast<int32_t>(q);
+    float pow2q = pow2i_scalar(qi);
+    float r = std::fma(q, NEG_LN2_LO, std::fma(q, NEG_LN2_HI, t));
+    float r2 = r * r;
+    float r4 = r2 * r2;
+    float q0 = std::fma(r, EXP_C1, EXP_C0);
+    float q1 = std::fma(r, EXP_C3, EXP_C2);
+    float q2 = std::fma(r, EXP_C5, EXP_C4);
+    float p = std::fma(r4, q2, std::fma(r2, q1, q0));
+    float y = std::fma(r2, p, r);
+    float em1 = std::fma(y, pow2q, pow2q - 1.0f);
+    float z = em1 / (em1 + 2.0f);
+    return std::copysign(z, x);
 }
 
 inline __m256 tanh_f32x8(__m256 x) noexcept {
     const __m256 sign_mask = _mm256_set1_ps(-0.0f);
-    const __m256 one = _mm256_set1_ps(1.0f);
-    const __m256 two = _mm256_set1_ps(2.0f);
+    const __m256 magic_f = _mm256_set1_ps(MAGIC_F32);
+    const __m256i magic_i = _mm256_set1_epi32(MAGIC_I32);
 
+    __m256 sign = _mm256_and_ps(x, sign_mask);
     __m256 ax = _mm256_andnot_ps(sign_mask, x);
-    __m256 e2 = exp_f32x8(_mm256_add_ps(ax, ax));
-    __m256 em1 = _mm256_sub_ps(e2, one);
-    __m256 t = _mm256_div_ps(em1, _mm256_add_ps(em1, two));
+    __m256 xc = _mm256_min_ps(ax, _mm256_set1_ps(9.5f));
+    __m256 t = _mm256_add_ps(xc, xc);
 
-    __m256 sat = _mm256_cmp_ps(ax, _mm256_set1_ps(9.5f), _CMP_GE_OQ);
-    __m256 mag_hi = _mm256_blendv_ps(t, one, sat);
+    __m256 q_magic = _mm256_fmadd_ps(t, _mm256_set1_ps(INV_LN2), magic_f);
+    __m256 q = _mm256_sub_ps(q_magic, magic_f);
+    __m256i qi = _mm256_sub_epi32(_mm256_castps_si256(q_magic), magic_i);
+    __m256 pow2q = pow2i_f32x8(qi);
 
-    __m256 x2 = _mm256_mul_ps(ax, ax);
-    __m256 small_mag = _mm256_fmadd_ps(
-        ax,
-        _mm256_mul_ps(x2, _mm256_fmadd_ps(x2, _mm256_set1_ps(0.13333334f), _mm256_set1_ps(-0.33333334f))),
-        ax);
-    __m256 is_small = _mm256_cmp_ps(ax, _mm256_set1_ps(0.0625f), _CMP_LT_OQ);
-    __m256 mag = _mm256_blendv_ps(mag_hi, small_mag, is_small);
+    __m256 r = _mm256_fmadd_ps(
+        q, _mm256_set1_ps(NEG_LN2_LO),
+        _mm256_fmadd_ps(q, _mm256_set1_ps(NEG_LN2_HI), t));
 
-    __m256 res = _mm256_or_ps(mag, _mm256_and_ps(x, sign_mask));
-    return _mm256_blendv_ps(res, x, _mm256_cmp_ps(x, x, _CMP_UNORD_Q));
+    __m256 r2 = _mm256_mul_ps(r, r);
+    __m256 r4 = _mm256_mul_ps(r2, r2);
+    __m256 q0 = _mm256_fmadd_ps(r, _mm256_set1_ps(EXP_C1), _mm256_set1_ps(EXP_C0));
+    __m256 q1 = _mm256_fmadd_ps(r, _mm256_set1_ps(EXP_C3), _mm256_set1_ps(EXP_C2));
+    __m256 q2 = _mm256_fmadd_ps(r, _mm256_set1_ps(EXP_C5), _mm256_set1_ps(EXP_C4));
+    __m256 p = _mm256_fmadd_ps(r4, q2, _mm256_fmadd_ps(r2, q1, q0));
+    __m256 y = _mm256_fmadd_ps(r2, p, r);
+
+    __m256 em1 = _mm256_fmadd_ps(y, pow2q, _mm256_sub_ps(pow2q, _mm256_set1_ps(1.0f)));
+    __m256 z = _mm256_div_ps(em1, _mm256_add_ps(em1, _mm256_set1_ps(2.0f)));
+    z = _mm256_blendv_ps(z, x, _mm256_cmp_ps(x, x, _CMP_UNORD_Q));
+    return _mm256_or_ps(z, sign);
 }
 
 inline float hypot_scalar(float a, float b) noexcept {
