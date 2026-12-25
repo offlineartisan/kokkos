@@ -525,8 +525,74 @@ class simd_device_math_ops_functor {
   }
 };
 
+// Compares lane by lane with the scalar functions, including the sign of zero.
+inline void host_check_float_result(float computed, float expected) {
+  if (std::isnan(expected)) {
+    EXPECT_TRUE(std::isnan(computed));
+  } else {
+    EXPECT_FLOAT_EQ(computed, expected);
+    EXPECT_EQ(std::signbit(computed), std::signbit(expected));
+  }
+}
+
+template <typename Abi>
+void host_check_float_math_edge_cases_one_abi() {
+  if constexpr (is_simd_avail_v<float, Abi>) {
+    using simd_type       = Kokkos::Experimental::basic_simd<float, Abi>;
+    constexpr auto flag   = Kokkos::Experimental::simd_flag_default;
+    constexpr size_t size = 16;
+    static_assert(size % simd_type::size() == 0);
+
+    constexpr float inf = std::numeric_limits<float>::infinity();
+    constexpr float nan = std::numeric_limits<float>::quiet_NaN();
+
+    // Overflow, underflow and subnormal results
+    const float exp_x[size] = {0.0f,    -0.0f,  inf,   -inf,  nan,   -90.0f,
+                               -105.0f, 90.0f,  1.0f,  -1.0f, 10.0f, -10.0f,
+                               88.7f,   -87.0f, 20.0f, -20.0f};
+    // Cancellation near zero and saturation
+    const float tanh_x[size] = {0.0f,    -0.0f, inf,    -inf,  nan,    1e-40f,
+                                -1e-40f, 1e-5f, -1e-5f, 1e-3f, -1e-3f, 0.25f,
+                                -0.25f,  1.0f,  10.0f,  -10.0f};
+    // Squares that overflow or underflow, and infinity paired with NaN
+    const float hypot_x[size] = {0.0f,  -0.0f,  inf,   -inf, inf, nan,
+                                 1e30f, 1e-30f, 3.0f,  nan,  nan, 1e-40f,
+                                 0.0f,  -5.0f,  3e38f, 1e30f};
+    const float hypot_y[size] = {0.0f,  -0.0f,  1.0f,  1.0f,  nan, 1.0f,
+                                 1e30f, 1e-30f, -4.0f, -inf,  nan, 1e-40f,
+                                 2.0f,  0.0f,   3e38f, 1e-30f};
+
+    for (size_t i = 0; i < size; i += simd_type::size()) {
+      const auto exp_r   = Kokkos::exp(simd_type(exp_x + i, flag));
+      const auto tanh_r  = Kokkos::tanh(simd_type(tanh_x + i, flag));
+      const auto hypot_r = Kokkos::hypot(simd_type(hypot_x + i, flag),
+                                         simd_type(hypot_y + i, flag));
+      for (size_t lane = 0; lane < simd_type::size(); ++lane) {
+        const size_t j = i + lane;
+        host_check_float_result(exp_r[lane], Kokkos::exp(exp_x[j]));
+        host_check_float_result(tanh_r[lane], Kokkos::tanh(tanh_x[j]));
+        host_check_float_result(hypot_r[lane],
+                                Kokkos::hypot(hypot_x[j], hypot_y[j]));
+      }
+    }
+  }
+}
+
+template <typename... Abis>
+void host_check_float_math_edge_cases_all_abis(
+    Kokkos::Experimental::Impl::abi_set<Abis...>) {
+  (host_check_float_math_edge_cases_one_abi<Abis>(), ...);
+}
+
 TEST(KOKKOS_SIMD_TEST_SUITE, host_math_ops) {
   host_check_math_ops_all_abis(test_host_abi_set());
+}
+
+TEST(KOKKOS_SIMD_TEST_SUITE, host_math_ops_edge_cases) {
+#if __FINITE_MATH_ONLY__
+  GTEST_SKIP() << "skipping when compiling with -ffinite-math-only";
+#endif
+  host_check_float_math_edge_cases_all_abis(test_host_abi_set());
 }
 
 KOKKOS_SIMD_DEVICE_TEST(KOKKOS_SIMD_TEST_SUITE, device_math_ops) {

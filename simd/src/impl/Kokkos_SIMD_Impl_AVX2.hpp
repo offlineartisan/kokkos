@@ -5,6 +5,7 @@
 #define KOKKOS_SIMD_IMPL_AVX2_HPP
 
 #include <immintrin.h>
+#include <limits>
 #include <Kokkos_Array.hpp>
 #include <Kokkos_SIMD_Common.hpp>
 #include <Kokkos_BitManipulation.hpp>  // bit_cast
@@ -1693,6 +1694,119 @@ struct simd_native_ops<float, simd_abi::avx2_fixed_size<8>, simd_host_tag> {
   KOKKOS_SIMD_IMPL_DEFINE_UNARY_MATH_OP_HOST(vector_type, exp, _mm256_exp_ps(v))
   KOKKOS_SIMD_IMPL_DEFINE_UNARY_MATH_OP_HOST(vector_type, log, _mm256_log_ps(v))
 #endif
+
+  // exp(x) = 2^q * (1 + y), where r = x - q * ln(2) and y = exp(r) - 1.
+  // Returning y instead of exp(r) keeps the low bits that tanh needs near 0.
+  KOKKOS_IMPL_HOST_FORCEINLINE_FUNCTION
+  static vector_type exp_reduce(vector_type x, __m256i& q) {
+    const vector_type n =
+        _mm256_round_ps(_mm256_mul_ps(x, _mm256_set1_ps(1.442695f)),  // 1/ln(2)
+                        (_MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC));
+    q = _mm256_cvtps_epi32(n);
+
+    // Subtract ln(2) in two parts, so that r keeps its low bits.
+    vector_type r = _mm256_fnmadd_ps(n, _mm256_set1_ps(0x1.62e4p-1f), x);
+    r             = _mm256_fnmadd_ps(n, _mm256_set1_ps(1.4286068e-6f), r);
+
+    // Minimax polynomial for (exp(r) - 1 - r) / r^2, relative error of exp(r)
+    // about 1e-10 before rounding.
+    const vector_type r2 = _mm256_mul_ps(r, r);
+    const vector_type r4 = _mm256_mul_ps(r2, r2);
+    const vector_type p0 =
+        _mm256_fmadd_ps(r, _mm256_set1_ps(0.16666666f), _mm256_set1_ps(0.5f));
+    const vector_type p1 = _mm256_fmadd_ps(r, _mm256_set1_ps(0.008333571f),
+                                           _mm256_set1_ps(0.041666463f));
+    const vector_type p2 = _mm256_fmadd_ps(r, _mm256_set1_ps(0.00019739478f),
+                                           _mm256_set1_ps(0.0013935087f));
+    const vector_type p  = _mm256_fmadd_ps(r4, p2, _mm256_fmadd_ps(r2, p1, p0));
+    return _mm256_fmadd_ps(r2, p, r);
+  }
+
+  // 2^q for q in [-126, 127].
+  KOKKOS_IMPL_HOST_FORCEINLINE_FUNCTION
+  static vector_type exp2_int(__m256i q) {
+    return _mm256_castsi256_ps(
+        _mm256_slli_epi32(_mm256_add_epi32(q, _mm256_set1_epi32(127)), 23));
+  }
+
+  KOKKOS_IMPL_HOST_FORCEINLINE_FUNCTION
+  static vector_type exp_impl(vector_type x) {
+    // exp(x) rounds to 0 below lo and to infinity above hi.
+    const vector_type lo = _mm256_set1_ps(-104.0f);
+    const vector_type hi = _mm256_set1_ps(88.72284f);
+
+    __m256i q;
+    const vector_type y =
+        exp_reduce(_mm256_min_ps(_mm256_max_ps(x, lo), hi), q);
+
+    // Scale in two steps because 2^q alone can be out of range.
+    const __m256i q1 = _mm256_srai_epi32(q, 1);
+    const __m256i q2 = _mm256_sub_epi32(q, q1);
+    vector_type z    = _mm256_add_ps(_mm256_set1_ps(1.0f), y);
+    z = _mm256_mul_ps(_mm256_mul_ps(z, exp2_int(q1)), exp2_int(q2));
+
+    z = _mm256_andnot_ps(_mm256_cmp_ps(x, lo, _CMP_LT_OQ), z);
+    z = _mm256_blendv_ps(z,
+                         _mm256_set1_ps(std::numeric_limits<float>::infinity()),
+                         _mm256_cmp_ps(x, hi, _CMP_GT_OQ));
+    return _mm256_blendv_ps(z, x, _mm256_cmp_ps(x, x, _CMP_UNORD_Q));
+  }
+
+  // tanh(|x|) = expm1(2|x|) / (expm1(2|x|) + 2)
+  KOKKOS_IMPL_HOST_FORCEINLINE_FUNCTION
+  static vector_type tanh_impl(vector_type x) {
+    const vector_type sign_bit = _mm256_set1_ps(-0.0f);
+    const vector_type one      = _mm256_set1_ps(1.0f);
+
+    // tanh(x) rounds to 1 from 9.5 on.
+    const vector_type a =
+        _mm256_min_ps(_mm256_andnot_ps(sign_bit, x), _mm256_set1_ps(9.5f));
+
+    __m256i q;
+    const vector_type y     = exp_reduce(_mm256_add_ps(a, a), q);
+    const vector_type scale = exp2_int(q);
+    const vector_type em1 =
+        _mm256_fmadd_ps(y, scale, _mm256_sub_ps(scale, one));
+    const vector_type z = _mm256_or_ps(
+        _mm256_div_ps(em1, _mm256_add_ps(em1, _mm256_set1_ps(2.0f))),
+        _mm256_and_ps(sign_bit, x));
+    return _mm256_blendv_ps(z, x, _mm256_cmp_ps(x, x, _CMP_UNORD_Q));
+  }
+
+  // max * sqrt(1 + (min / max)^2), so that no square overflows or underflows.
+  KOKKOS_IMPL_HOST_FORCEINLINE_FUNCTION
+  static vector_type hypot_impl(vector_type x, vector_type y) {
+    const vector_type sign_bit = _mm256_set1_ps(-0.0f);
+    const vector_type one      = _mm256_set1_ps(1.0f);
+    const vector_type inf =
+        _mm256_set1_ps(std::numeric_limits<float>::infinity());
+
+    const vector_type ax = _mm256_andnot_ps(sign_bit, x);
+    const vector_type ay = _mm256_andnot_ps(sign_bit, y);
+    const vector_type mn = _mm256_min_ps(ax, ay);
+    const vector_type mx = _mm256_max_ps(ax, ay);
+
+    // Divide by 1 when both inputs are 0.
+    const vector_type is_zero =
+        _mm256_cmp_ps(mx, _mm256_setzero_ps(), _CMP_EQ_OQ);
+    const vector_type r = _mm256_div_ps(mn, _mm256_blendv_ps(mx, one, is_zero));
+    vector_type z =
+        _mm256_mul_ps(mx, _mm256_sqrt_ps(_mm256_fmadd_ps(r, r, one)));
+
+    // An infinite input wins over NaN.
+    z = _mm256_blendv_ps(z, _mm256_add_ps(x, y),
+                         _mm256_cmp_ps(x, y, _CMP_UNORD_Q));
+    return _mm256_blendv_ps(z, inf,
+                            _mm256_or_ps(_mm256_cmp_ps(ax, inf, _CMP_EQ_OQ),
+                                         _mm256_cmp_ps(ay, inf, _CMP_EQ_OQ)));
+  }
+
+#ifndef KOKKOS_HAVE_INTEL_SVML
+  KOKKOS_SIMD_IMPL_DEFINE_UNARY_MATH_OP_HOST(vector_type, exp, exp_impl(v))
+#endif
+  KOKKOS_SIMD_IMPL_DEFINE_UNARY_MATH_OP_HOST(vector_type, tanh, tanh_impl(v))
+  KOKKOS_SIMD_IMPL_DEFINE_BINARY_MATH_OP_HOST(vector_type, hypot,
+                                              hypot_impl(lhs, rhs))
 
   KOKKOS_SIMD_IMPL_DEFINE_TERNARY_MATH_OP_HOST(vector_type, fma,
                                                _mm256_fmadd_ps(a, b, c))
