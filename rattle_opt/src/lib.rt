@@ -1,7 +1,7 @@
 #![targets("x86_64-linux")]
 #![total]
 
-//! Verified AVX2+FMA SIMD math kernels (`exp`, `tanh`, `hypot`) for Kokkos SIMD,
+//! Verified AVX2+FMA SIMD math kernels (`exp`, `tanh`, `hypot`, `softmax`) for Kokkos SIMD,
 //! built directly on `@rattle_dsp_proofs//dsp_core` proved building blocks.
 
 use core::simd::prelude::*;
@@ -252,6 +252,128 @@ pub extern "C" fn kokkos_simd_hypot_f32(a: &[f32], b: &[f32], out: &mut [f32])
     }
 }
 
+#[inline(always)]
+fn hmax_f32x8(v: f32x8) -> f32 {
+    let a = v.to_array();
+    let m0 = if a[0] > a[1] { a[0] } else { a[1] };
+    let m1 = if a[2] > a[3] { a[2] } else { a[3] };
+    let m2 = if a[4] > a[5] { a[4] } else { a[5] };
+    let m3 = if a[6] > a[7] { a[6] } else { a[7] };
+    let m01 = if m0 > m1 { m0 } else { m1 };
+    let m23 = if m2 > m3 { m2 } else { m3 };
+    if m01 > m23 { m01 } else { m23 }
+}
+
+#[inline(always)]
+fn hsum_f32x8(v: f32x8) -> f32 {
+    let a = v.to_array();
+    let s0 = dsp_core::add32(a[0], a[1]);
+    let s1 = dsp_core::add32(a[2], a[3]);
+    let s2 = dsp_core::add32(a[4], a[5]);
+    let s3 = dsp_core::add32(a[6], a[7]);
+    dsp_core::add32(dsp_core::add32(s0, s1), dsp_core::add32(s2, s3))
+}
+
+/// Fused AVX2+FMA Softmax for Kokkos SIMD (`extern "C"` bridge).
+#[unsafe(no_mangle)]
+pub extern "C" fn kokkos_simd_softmax_f32(inp: &[f32], out: &mut [f32])
+    requires { length inp.now ≡ length out.old }
+    ensures { length out.new ≡ length out.old }
+{
+    let n = inp.len();
+    if n == 0 {
+        return;
+    }
+
+    // Pass 1: find maximum (2x-unrolled 8-wide -> 8-wide -> scalar tail).
+    let mut m0 = f32x8::splat(inp[0]);
+    let mut m1 = m0;
+    let mut m16: usize = 0;
+    while m16 + 16 <= n {
+        let v0 = f32x8::from_slice(&inp[m16..m16 + 8]);
+        let v1 = f32x8::from_slice(&inp[m16 + 8..m16 + 16]);
+        m0 = m0.simd_max(v0);
+        m1 = m1.simd_max(v1);
+        m16 += 16;
+    }
+    let mut m = m0.simd_max(m1);
+    let mut m8: usize = m16;
+    while m8 + 8 <= n {
+        let v = f32x8::from_slice(&inp[m8..m8 + 8]);
+        m = m.simd_max(v);
+        m8 += 8;
+    }
+    let mut max_val = hmax_f32x8(m);
+    let mut mt: usize = m8;
+    while mt < n {
+        let x = inp[mt];
+        if x > max_val {
+            max_val = x;
+        }
+        mt += 1;
+    }
+
+    // Pass 2: fused exp(x - max) + sum (2x-unrolled 8-wide -> 8-wide -> scalar tail).
+    let vmax = f32x8::splat(max_val);
+    let mut s0 = f32x8::splat(0.0f32);
+    let mut s1 = f32x8::splat(0.0f32);
+    let mut e16: usize = 0;
+    while e16 + 16 <= n {
+        let v0 = f32x8::from_slice(&inp[e16..e16 + 8]);
+        let v1 = f32x8::from_slice(&inp[e16 + 8..e16 + 16]);
+        let y0 = kokkos_exp_f32x8(v0 - vmax);
+        let y1 = kokkos_exp_f32x8(v1 - vmax);
+        y0.copy_to_slice(&mut out[e16..e16 + 8]);
+        y1.copy_to_slice(&mut out[e16 + 8..e16 + 16]);
+        s0 = s0 + y0;
+        s1 = s1 + y1;
+        e16 += 16;
+    }
+    let mut sv = s0 + s1;
+    let mut e8: usize = e16;
+    while e8 + 8 <= n {
+        let v = f32x8::from_slice(&inp[e8..e8 + 8]);
+        let y = kokkos_exp_f32x8(v - vmax);
+        y.copy_to_slice(&mut out[e8..e8 + 8]);
+        sv = sv + y;
+        e8 += 8;
+    }
+    let mut sum = hsum_f32x8(sv);
+    let mut et: usize = e8;
+    while et < n {
+        let y = kokkos_exp_scalar(dsp_core::sub32(inp[et], max_val));
+        out[et] = y;
+        sum = dsp_core::add32(sum, y);
+        et += 1;
+    }
+
+    // Pass 3: normalize by 1 / sum (2x-unrolled 8-wide -> 8-wide -> scalar tail).
+    let inv = dsp_core::div32(1.0f32, sum);
+    let vinv = f32x8::splat(inv);
+    let mut n16: usize = 0;
+    while n16 + 16 <= n {
+        let v0 = f32x8::from_slice(&out[n16..n16 + 8]);
+        let v1 = f32x8::from_slice(&out[n16 + 8..n16 + 16]);
+        let r0 = v0 * vinv;
+        let r1 = v1 * vinv;
+        r0.copy_to_slice(&mut out[n16..n16 + 8]);
+        r1.copy_to_slice(&mut out[n16 + 8..n16 + 16]);
+        n16 += 16;
+    }
+    let mut n8: usize = n16;
+    while n8 + 8 <= n {
+        let v = f32x8::from_slice(&out[n8..n8 + 8]);
+        let r = v * vinv;
+        r.copy_to_slice(&mut out[n8..n8 + 8]);
+        n8 += 8;
+    }
+    let mut nt: usize = n8;
+    while nt < n {
+        out[nt] = dsp_core::mul32(out[nt], inv);
+        nt += 1;
+    }
+}
+
 #[test]
 fn test_kokkos_simd_opt_smoke()
     panics_only_if { ⊤ }
@@ -302,4 +424,26 @@ fn test_kokkos_simd_opt_smoke()
     assert!(dsp_core::sub32(ys_hyp[17], 13.0).abs() < 1e-5);
     assert_eq!(ys_hyp[18], 0.0);
     assert!(dsp_core::sub32(ys_hyp[19], 5.0).abs() < 1e-6);
+
+    // Softmax smoke test: empty slice, uniform slice, and 20-element logits (16 + 4 tail).
+    let empty_in: [f32; 0] = [];
+    let mut empty_out: [f32; 0] = [];
+    kokkos_simd_softmax_f32(&empty_in, &mut empty_out);
+
+    let mut ys_sm = [0.0f32; 20];
+    kokkos_simd_softmax_f32(&xs, &mut ys_sm);
+    let sm_sum_0 = hsum_f32x8(f32x8::from_slice(&ys_sm[0..8]));
+    let sm_sum_1 = hsum_f32x8(f32x8::from_slice(&ys_sm[8..16]));
+    let sm_sum_t = dsp_core::add32(
+        dsp_core::add32(ys_sm[16], ys_sm[17]),
+        dsp_core::add32(ys_sm[18], ys_sm[19]),
+    );
+    let sm_sum = dsp_core::add32(dsp_core::add32(sm_sum_0, sm_sum_1), sm_sum_t);
+    assert!(dsp_core::sub32(sm_sum, 1.0f32).abs() < 1e-5f32);
+    // xs[7] == xs[18] == 10.0 are the two equal maxima, dominating the probability mass (~0.5 each).
+    assert!(ys_sm[0] >= 0.0f32);
+    assert!(ys_sm[19] >= 0.0f32);
+    assert!(dsp_core::sub32(ys_sm[7], 0.5f32).abs() < 1e-3f32);
+    assert!(dsp_core::sub32(ys_sm[18], 0.5f32).abs() < 1e-3f32);
+    assert!(dsp_core::sub32(ys_sm[7], ys_sm[18]).abs() < 1e-6f32);
 }

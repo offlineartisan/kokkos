@@ -93,6 +93,42 @@ static void scalar_hypot_loop(const float* __restrict a, const float* __restrict
     }
 }
 
+__attribute__((noinline))
+static void scalar_softmax_batch(const float* __restrict inp, float* __restrict out, size_t batch, size_t dim) {
+    for (size_t b = 0; b < batch; ++b) {
+        const float* __restrict x = inp + b * dim;
+        float* __restrict y = out + b * dim;
+        if (dim == 0) continue;
+        float max_val = x[0];
+        for (size_t i = 1; i < dim; ++i) {
+            if (x[i] > max_val) max_val = x[i];
+        }
+        float sum = 0.0f;
+        for (size_t i = 0; i < dim; ++i) {
+            float e = std::expf(x[i] - max_val);
+            y[i] = e;
+            sum += e;
+        }
+        float inv = 1.0f / sum;
+        for (size_t i = 0; i < dim; ++i) {
+            y[i] *= inv;
+        }
+    }
+}
+
+static double max_row_sum_err(const std::vector<float>& probs, size_t batch, size_t dim) {
+    double max_err = 0.0;
+    for (size_t b = 0; b < batch; ++b) {
+        double s = 0.0;
+        for (size_t i = 0; i < dim; ++i) {
+            s += static_cast<double>(probs[b * dim + i]);
+        }
+        double err = std::fabs(s - 1.0);
+        if (err > max_err) max_err = err;
+    }
+    return max_err;
+}
+
 int main(int argc, char** argv) {
     std::vector<std::string> candidates;
     if (argc > 1) {
@@ -120,7 +156,8 @@ int main(int argc, char** argv) {
     auto exp_rattle = reinterpret_cast<UnaryFn>(dlsym(handle, "kokkos_simd_exp_f32"));
     auto tanh_rattle = reinterpret_cast<UnaryFn>(dlsym(handle, "kokkos_simd_tanh_f32"));
     auto hypot_rattle = reinterpret_cast<BinaryFn>(dlsym(handle, "kokkos_simd_hypot_f32"));
-    if (!exp_rattle || !tanh_rattle || !hypot_rattle) {
+    auto softmax_rattle = reinterpret_cast<UnaryFn>(dlsym(handle, "kokkos_simd_softmax_f32"));
+    if (!exp_rattle || !tanh_rattle || !hypot_rattle || !softmax_rattle) {
         std::fprintf(stderr, "Failed to resolve symbols: %s\n", dlerror());
         dlclose(handle);
         return 1;
@@ -199,6 +236,37 @@ int main(int argc, char** argv) {
     std::printf("%-24s | %10.3f | %10.3f | %7.2fx | %10.3e | %10.3e | %7u\n",
                 "kokkos_simd_hypot_f32", t_hypot_scalar, t_hypot_rattle,
                 t_hypot_scalar / t_hypot_rattle, acc_hypot.max_abs, acc_hypot.max_rel, acc_hypot.max_ulp);
+
+    // 4. Batched Transformer Softmax (128 x 512 = 65536 floats)
+    constexpr size_t SM_BATCH = 128;
+    constexpr size_t SM_DIM = 512;
+    constexpr size_t SM_TOTAL = SM_BATCH * SM_DIM;
+    std::uniform_real_distribution<float> dist_sm(-10.0f, 10.0f);
+    std::vector<float> in_sm(SM_TOTAL);
+    for (size_t i = 0; i < SM_TOTAL; ++i) {
+        in_sm[i] = dist_sm(rng);
+    }
+    std::vector<float> ref_sm(SM_TOTAL), got_sm(SM_TOTAL);
+    scalar_softmax_batch(in_sm.data(), ref_sm.data(), SM_BATCH, SM_DIM);
+    for (size_t b = 0; b < SM_BATCH; ++b) {
+        softmax_rattle(in_sm.data() + b * SM_DIM, SM_DIM, got_sm.data() + b * SM_DIM, SM_DIM);
+    }
+    Accuracy acc_sm = check_accuracy(ref_sm, got_sm);
+    double sm_sum_err = max_row_sum_err(got_sm, SM_BATCH, SM_DIM);
+    double t_sm_scalar = bench_median_ns_per_elem([&]() {
+        scalar_softmax_batch(in_sm.data(), ref_sm.data(), SM_BATCH, SM_DIM);
+        do_not_optimize(ref_sm.data());
+    }, SM_TOTAL, WARMUP, TRIALS, ITERS);
+    double t_sm_rattle = bench_median_ns_per_elem([&]() {
+        for (size_t b = 0; b < SM_BATCH; ++b) {
+            softmax_rattle(in_sm.data() + b * SM_DIM, SM_DIM, got_sm.data() + b * SM_DIM, SM_DIM);
+        }
+        do_not_optimize(got_sm.data());
+    }, SM_TOTAL, WARMUP, TRIALS, ITERS);
+    std::printf("%-24s | %10.3f | %10.3f | %7.2fx | %10.3e | %10.3e | %7u\n",
+                "softmax_f32 (128x512)", t_sm_scalar, t_sm_rattle,
+                t_sm_scalar / t_sm_rattle, acc_sm.max_abs, acc_sm.max_rel, acc_sm.max_ulp);
+    std::printf("  softmax max |sum(p) - 1.0| across %zu rows = %.3e\n", SM_BATCH, sm_sum_err);
 
     dlclose(handle);
     return 0;

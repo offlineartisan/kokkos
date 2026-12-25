@@ -1,4 +1,4 @@
-# Target Sheet: Kokkos SIMD Math (`exp`, `tanh`, `hypot`)
+# Target Sheet: Kokkos SIMD Math (`exp`, `tanh`, `hypot`, `softmax`)
 
 ## 1. Target Functions
 
@@ -12,6 +12,7 @@
   - `kokkos_simd_exp_f32(inp: &[f32], out: &mut [f32])`
   - `kokkos_simd_tanh_f32(inp: &[f32], out: &mut [f32])`
   - `kokkos_simd_hypot_f32(a: &[f32], b: &[f32], out: &mut [f32])`
+  - `kokkos_simd_softmax_f32(inp: &[f32], out: &mut [f32])` (fused 3-pass numerically stable Softmax: 2×-unrolled `simd_max`, fused `kokkos_exp_f32x8(v - vmax)` + dual-accumulator sum, and 2×-unrolled `1 / sum` normalization)
 - **C++17 AVX2+FMA backport** (`rattle_opt/backport/kokkos_simd_backport.hpp`):
   - Header-only `<immintrin.h>` mirror of the same 2×-unrolled kernels. Note: Rattle formal verification proofs cover **only** `rattle_opt/src/lib.rt`, not the C++17 backport.
 
@@ -25,13 +26,14 @@
 
 ## 3. `dsp_core` Proof Reuse
 
-All three Rattle kernels in `rattle_opt/src/lib.rt` are built directly on `@rattle_dsp_proofs//dsp_core` verified building blocks:
+All four Rattle kernels in `rattle_opt/src/lib.rt` are built directly on `@rattle_dsp_proofs//dsp_core` verified building blocks:
 
 | Kernel | Reused `dsp_core` primitives |
 | :--- | :--- |
 | `kokkos_simd_exp_f32` | `cw_reduce_fma32`, `cw_reduce_fma_f32x8`, `exp_estrin5_fma32`, `exp_estrin5_fma_f32x8`, `pow2i_f32`, `pow2i_f32x8`, `f32x8_to_i32x8`, `mul32` |
 | `kokkos_simd_tanh_f32` | `kokkos_exp_scalar` / `kokkos_exp_f32x8`, `tanh_rational32`, `tanh_rational_f32x8`, `add32`, `sub32` |
 | `kokkos_simd_hypot_f32` | `hypot_core_fma32`, `hypot_core_fma_f32x8` |
+| `kokkos_simd_softmax_f32` | `kokkos_exp_scalar` / `kokkos_exp_f32x8`, `add32`, `sub32`, `mul32`, `div32` |
 
 ## 4. Numerical Contract & Known Gaps
 
@@ -39,6 +41,7 @@ All three Rattle kernels in `rattle_opt/src/lib.rt` are built directly on `@ratt
   - `exp_f32`: **Regime B** (≤ 1 ULP on normal finite domain `[-87.3, 88.7]`; verified ≤ 1 ULP on `[-20, 20]`; `NaN` and `±Inf` handled).
   - `tanh_f32`: **Regime B** (≤ 5 ULP / `4.686e-07` max relative error / `5.960e-08` max absolute error across `[-10, 10]`; 0 ULP on `1e-40f`, `1e-5f`, `1e-3f` via the `|x| < 0.0625f` odd-polynomial branch; `-0.0f`, `±Inf`, and `NaN` handled).
   - `hypot_f32`: **Regime B** (≤ 2 ULP on finite non-overflowing/non-underflowing pairs, including `1e30` and `1e-30` via `max * sqrt(1 + (min/max)^2)` scaling; 0 ULP on `1e30`, `1e-30`, and `1e-40` subnormals; `hypot(±Inf, NaN) = +Inf` and `NaN` propagation handled).
+  - `softmax_f32`: **Regime B** (numerically stable `max`-shifted softmax; max probability error `4.098e-08` and max `|sum(p) - 1.0| = 1.641e-07` Rattle / `1.735e-07` backport on batched `128 × 512` logits in `[-10, 10]`; handles `n == 0` early return and arbitrary tail lengths).
 
 ### Remaining Known Gaps
 

@@ -105,6 +105,49 @@ static void backport_hypot_loop(const float* __restrict a, const float* __restri
     kokkos_simd_backport::kokkos_simd_hypot_f32(a, b, out, n);
 }
 
+__attribute__((noinline))
+static void scalar_softmax_batch(const float* __restrict inp, float* __restrict out, size_t batch, size_t dim) {
+    for (size_t b = 0; b < batch; ++b) {
+        const float* __restrict x = inp + b * dim;
+        float* __restrict y = out + b * dim;
+        if (dim == 0) continue;
+        float max_val = x[0];
+        for (size_t i = 1; i < dim; ++i) {
+            if (x[i] > max_val) max_val = x[i];
+        }
+        float sum = 0.0f;
+        for (size_t i = 0; i < dim; ++i) {
+            float e = std::expf(x[i] - max_val);
+            y[i] = e;
+            sum += e;
+        }
+        float inv = 1.0f / sum;
+        for (size_t i = 0; i < dim; ++i) {
+            y[i] *= inv;
+        }
+    }
+}
+
+__attribute__((noinline))
+static void backport_softmax_batch(const float* __restrict inp, float* __restrict out, size_t batch, size_t dim) {
+    for (size_t b = 0; b < batch; ++b) {
+        kokkos_simd_backport::kokkos_simd_softmax_f32(inp + b * dim, out + b * dim, dim);
+    }
+}
+
+static double max_row_sum_err(const std::vector<float>& probs, size_t batch, size_t dim) {
+    double max_err = 0.0;
+    for (size_t b = 0; b < batch; ++b) {
+        double s = 0.0;
+        for (size_t i = 0; i < dim; ++i) {
+            s += static_cast<double>(probs[b * dim + i]);
+        }
+        double err = std::fabs(s - 1.0);
+        if (err > max_err) max_err = err;
+    }
+    return max_err;
+}
+
 static void run_edge_case_audit() {
     const float pos_zero = +0.0f;
     const float neg_zero = -0.0f;
@@ -295,8 +338,36 @@ int main() {
                 "kokkos_simd_hypot_f32", t_hypot_scalar, t_hypot_bp,
                 t_hypot_scalar / t_hypot_bp, acc_hypot.max_abs, acc_hypot.max_rel, acc_hypot.max_ulp);
 
+    // 4. Batched Transformer Softmax (128 x 512 = 65536 floats)
+    constexpr size_t SM_BATCH = 128;
+    constexpr size_t SM_DIM = 512;
+    constexpr size_t SM_TOTAL = SM_BATCH * SM_DIM;
+    std::uniform_real_distribution<float> dist_sm(-10.0f, 10.0f);
+    std::vector<float> in_sm(SM_TOTAL);
+    for (size_t i = 0; i < SM_TOTAL; ++i) {
+        in_sm[i] = dist_sm(rng);
+    }
+    std::vector<float> ref_sm(SM_TOTAL), got_sm(SM_TOTAL);
+    scalar_softmax_batch(in_sm.data(), ref_sm.data(), SM_BATCH, SM_DIM);
+    backport_softmax_batch(in_sm.data(), got_sm.data(), SM_BATCH, SM_DIM);
+    Accuracy acc_sm = check_accuracy(ref_sm, got_sm);
+    double sm_sum_err = max_row_sum_err(got_sm, SM_BATCH, SM_DIM);
+    double t_sm_scalar = bench_median_ns_per_elem([&]() {
+        scalar_softmax_batch(in_sm.data(), ref_sm.data(), SM_BATCH, SM_DIM);
+        do_not_optimize(ref_sm.data());
+    }, SM_TOTAL, WARMUP, TRIALS, ITERS);
+    double t_sm_bp = bench_median_ns_per_elem([&]() {
+        backport_softmax_batch(in_sm.data(), got_sm.data(), SM_BATCH, SM_DIM);
+        do_not_optimize(got_sm.data());
+    }, SM_TOTAL, WARMUP, TRIALS, ITERS);
+    std::printf("%-24s | %10.3f | %12.3f | %7.2fx | %10.3e | %10.3e | %7u\n",
+                "softmax_f32 (128x512)", t_sm_scalar, t_sm_bp,
+                t_sm_scalar / t_sm_bp, acc_sm.max_abs, acc_sm.max_rel, acc_sm.max_ulp);
+    std::printf("  softmax max |sum(p) - 1.0| across %zu rows = %.3e\n", SM_BATCH, sm_sum_err);
+
     // Verify accuracy bounds and tail-handling (non-multiple of 16)
-    bool ok = (acc_exp.max_ulp <= 1) && (acc_tanh.max_abs < 1e-6) && (acc_hypot.max_ulp <= 2);
+    bool ok = (acc_exp.max_ulp <= 1) && (acc_tanh.max_abs < 1e-6) && (acc_hypot.max_ulp <= 2)
+              && (acc_sm.max_abs < 1e-6) && (sm_sum_err < 1e-6);
     for (size_t tail_n : {size_t(0), size_t(1), size_t(7), size_t(8), size_t(15), size_t(17), size_t(23)}) {
         std::vector<float> r(tail_n), g(tail_n);
         scalar_exp_loop(in_exp.data(), r.data(), tail_n);
@@ -310,6 +381,11 @@ int main() {
         scalar_hypot_loop(in_ha.data(), in_hb.data(), r.data(), tail_n);
         backport_hypot_loop(in_ha.data(), in_hb.data(), g.data(), tail_n);
         if (check_accuracy(r, g).max_ulp > 2) ok = false;
+
+        scalar_softmax_batch(in_sm.data(), r.data(), 1, tail_n);
+        backport_softmax_batch(in_sm.data(), g.data(), 1, tail_n);
+        if (check_accuracy(r, g).max_abs >= 1e-6) ok = false;
+        if (tail_n > 0 && max_row_sum_err(g, 1, tail_n) >= 1e-6) ok = false;
     }
 
     if (!ok) {
